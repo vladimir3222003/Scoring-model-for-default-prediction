@@ -210,3 +210,79 @@ Black
 Flake8
 
 GitHub Actions
+
+
+## Этап 1. Подготовка модели к промышленной эксплуатации
+
+Добавлена отдельная нейронная сеть `CreditDefaultMLP` в `src/pd_model/production`. Исходные Logistic Regression, Gradient Boosting, API и DVC Pipeline не изменены.
+
+**Модель и данные**
+
+MLP имеет архитектуру `45 → 64 → 32 → 1` с ReLU и Dropout 0.2, выход — logit. Используются реальные `data/processed/train.csv` и `test.csv`; validation составляет 20% исходного train и выделяется со stratify. Preprocessing обучается только на внутренней train-части. Дисбаланс учитывается через `pos_weight`, лучшая эпоха выбирается по validation ROC-AUC с early stopping.
+
+Артефакты сохраняются в `models/production/neural_network`: веса `mlp_best.pt`, `mlp_config.json`, `preprocessor.joblib`, `feature_names.json`, `training_metadata.json`, FP32 и INT8 ONNX. Порог 0.6238289475 выбран по validation F1 и используется одинаково для всех моделей.
+
+**Установка зависимостей**
+
+Для CPU-окружения:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r .\requirements-stage1.txt
+```
+
+Для GPU с CUDA 12.8 вместо CPU-сборок PyTorch и ONNX Runtime:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip uninstall -y torch onnxruntime onnxruntime-gpu
+.\.venv\Scripts\python.exe -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+.\.venv\Scripts\python.exe -m pip install onnx==1.24.0 onnxruntime-gpu==1.26.0 onnxscript==0.7.2
+```
+
+**Воспроизведение этапа из корня проекта**
+
+```powershell
+$env:PYTHONIOENCODING = "utf-8"
+.\.venv\Scripts\python.exe .\scripts\stage1\train_nn.py --device auto
+.\.venv\Scripts\python.exe .\scripts\stage1\export_onnx.py
+.\.venv\Scripts\python.exe .\scripts\stage1\validate_onnx.py
+.\.venv\Scripts\python.exe .\scripts\stage1\quantize_onnx.py
+.\.venv\Scripts\python.exe .\scripts\stage1\benchmark.py
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m black --check src tests scripts
+.\.venv\Scripts\python.exe -m flake8 src tests scripts --max-line-length=88 --extend-ignore=E203,W503
+.\.venv\Scripts\python.exe -m dvc status
+```
+
+Экспорт использует `torch.onnx.export(dynamo=True)`, opset 18 и динамический batch. Вход — `features: ['batch_size', 45]`, выход — `logits: ['batch_size', 1]`. Dynamic INT8 quantization реализована через `quantize_dynamic` с предварительным `quant_pre_process` на временной копии.
+
+**Фактические результаты**
+
+Лучшая эпоха — 31 из 43. Test ROC-AUC PyTorch составил 0.774238, PR-AUC (Average Precision) — 0.554535, Precision — 0.551948, Recall — 0.512434, F1 — 0.531458, Balanced Accuracy — 0.697154. На всех 6 000 test-объектах PyTorch и ONNX FP32 имеют 100% совпадение классов; max/mean/P99 абсолютной ошибки вероятности — `1.1921e-7`, `9.0185e-9`, `5.9679e-8`.
+
+| Метрика | ONNX FP32 | ONNX INT8 |
+|---|---:|---:|
+| ROC-AUC | 0.774238 | 0.773163 |
+| PR-AUC | 0.554535 | 0.553440 |
+| F1 | 0.531458 | 0.530884 |
+| Balanced Accuracy | 0.697154 | 0.696778 |
+| Размер, байт | 29 073 | 12 225 |
+| Mean batch 128 на CPU, мс | 0.057557 | 0.076720 |
+| Throughput batch 128 на CPU, samples/s | 2 223 863 | 1 668 405 |
+
+INT8 уменьшил модель на 57.95%, но незначительно снизил качество и увеличил последовательную latency в этом эксперименте.
+
+Краткая сводка benchmark после 10 прогревов и 200 повторений, 4 CPU-потока:
+
+| Конфигурация | Mean batch 1, мс | Mean batch 128, мс | Mean batch 512, мс | Throughput batch 512, samples/s |
+|---|---:|---:|---:|---:|
+| PyTorch FP32 CPU | 0.100961 | 0.192266 | 0.189585 | 2 700 636 |
+| ONNX FP32 CPU | 0.029560 | 0.057557 | 0.125751 | 4 071 538 |
+| ONNX INT8 CPU | 0.037644 | 0.076720 | 0.178766 | 2 864 079 |
+| PyTorch FP32 CUDA | 0.523091 | 0.473638 | 0.463963 | 1 103 537 |
+| ONNX FP32 CUDA | 0.259376 | 0.244523 | 0.243345 | 2 104 009 |
+
+На компьютере доступны GTX 1650 4 ГБ, PyTorch CUDA и ONNX `CUDAExecutionProvider`; обе GPU-конфигурации фактически измерены. Для этой небольшой сети рекомендован ONNX FP32 на CPU с четырьмя потоками и concurrency 1–2: GPU оказался медленнее, а при FP32 concurrency 8 throughput снижался. INT8 показал преимущество по throughput только при concurrency 8 в коротком нагрузочном тесте, поэтому для production по умолчанию выбран FP32.
+
+Полные batch 1/8/32/128/512, median/P95, нагрузочные результаты и рекомендации находятся в `reports/stage1/benchmark_report.md`, `benchmark_results.csv` и `load_test_results.csv`. Метрики — в `model_metrics.json`, проверка ONNX — в `onnx_validation.json`.
+
+**Ограничения:** измерения относятся только к inference модели на одном Windows-компьютере с i5-9300H и 8 ГБ RAM. Preprocessing, FastAPI и сеть не входят в latency; GPU-замер включает передачи CPU→GPU→CPU. Для серверного выбора ресурсов benchmark нужно повторить на целевом оборудовании.

@@ -1,0 +1,8 @@
+{
+  "input_dim": 45,
+  "hidden_dims": [
+    64,
+    32
+  ],
+  "dropout": 0.2
+}

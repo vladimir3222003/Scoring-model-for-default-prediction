@@ -1,0 +1,59 @@
+{
+  "hardware": {
+    "cpu_model": "Intel(R) Core(TM) i5-9300H CPU @ 2.40GHz",
+    "physical_cores": 4,
+    "logical_cores": 8,
+    "ram_bytes": 8423395328,
+    "gpu": {
+      "name": "NVIDIA GeForce GTX 1650",
+      "vram_bytes": 4294639616,
+      "compute_capability": "7.5"
+    },
+    "platform": "Windows-11-10.0.26300-SP0"
+  },
+  "versions": {
+    "python": "3.13.0",
+    "pytorch": "2.11.0+cu128",
+    "pytorch_cuda": "12.8",
+    "onnx": "1.24.0",
+    "onnxruntime": "1.26.0",
+    "numpy": "2.5.4",
+    "pandas": "3.1.1"
+  },
+  "available_onnxruntime_providers": [
+    "TensorrtExecutionProvider",
+    "CUDAExecutionProvider",
+    "CPUExecutionProvider"
+  ],
+  "settings": {
+    "batch_sizes": [
+      1,
+      8,
+      32,
+      128,
+      512
+    ],
+    "warmup": 10,
+    "repeats": 200,
+    "torch_threads": 4,
+    "onnx_session_threads": 4,
+    "load_concurrency": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "load_requests_per_level": 64,
+    "load_batch_size": 32,
+    "load_test_executed": true
+  },
+  "measurement_scope": "Model loading is excluded. GPU latency includes CPU-to-GPU input transfer and returning output to CPU.",
+  "completed_configurations": [
+    "pytorch_fp32_cpu",
+    "onnx_fp32_cpu",
+    "onnx_int8_cpu",
+    "pytorch_fp32_cuda",
+    "onnx_fp32_cuda"
+  ],
+  "skipped_tests": []
+}
