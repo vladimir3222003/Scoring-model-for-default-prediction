@@ -25,3 +25,14 @@ mlartifacts/
 
 # Great Expectations
 data/expectations/gx/uncommitted/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+!*.tfvars.example
+backend.hcl
+crash.log
+crash.*.log

@@ -286,3 +286,53 @@ INT8 уменьшил модель на 57.95%, но незначительно 
 Полные batch 1/8/32/128/512, median/P95, нагрузочные результаты и рекомендации находятся в `reports/stage1/benchmark_report.md`, `benchmark_results.csv` и `load_test_results.csv`. Метрики — в `model_metrics.json`, проверка ONNX — в `onnx_validation.json`.
 
 **Ограничения:** измерения относятся только к inference модели на одном Windows-компьютере с i5-9300H и 8 ГБ RAM. Preprocessing, FastAPI и сеть не входят в latency; GPU-замер включает передачи CPU→GPU→CPU. Для серверного выбора ресурсов benchmark нужно повторить на целевом оборудовании.
+
+
+## Этап 2. Cloud Infrastructure as Code на Google Cloud Platform
+
+В каталоге `infrastructure/` подготовлена модульная Terraform-конфигурация для GCP. Используется официальный провайдер `hashicorp/google` (`~> 6.0`) и Application Default Credentials без ключей в репозитории.
+
+**Архитектура**
+
+- VPC с отдельным Subnet и secondary ranges для Pods и Services.
+- Внутренние GCP Firewall Rules без открытого SSH и публичного ingress.
+- Cloud Router и Cloud NAT для исходящего трафика приватных GKE-узлов.
+- Regional GKE Standard с VPC-native networking, Dataplane V2, Network Policy и Workload Identity.
+- Отдельный CPU Node Pool с autoscaling и минимальной node service account ролью.
+- Опциональный GPU Node Pool, по умолчанию `enable_gpu_node_pool = false`.
+- Отдельный GCS bucket с Object Versioning для моделей, ONNX и отчётов.
+- Отдельный GCS bucket с Object Versioning для Terraform State.
+- Cloud Monitoring dashboard с метриками CPU, памяти и состояния узлов GKE.
+
+**Terraform-модули**
+
+- `modules/network`: VPC, Subnet, secondary ranges, firewall и Cloud NAT.
+- `modules/kubernetes`: GKE Standard, CPU/GPU Node Pools и IAM узлов.
+- `modules/storage`: bucket для ML-артефактов.
+- `modules/monitoring`: Cloud Monitoring dashboard.
+- `bootstrap/terraform-state`: отдельная конфигурация для State bucket.
+- `environments/dev`: связывает модули и включает необходимые GCP APIs.
+
+VPC Firewall управляет доступом на уровне сети и VM, а Kubernetes NetworkPolicy — связью между Pods и Services. Правила GKE, которые управляются самим сервисом, не дублируются.
+
+**Remote State и первоначальная настройка**
+
+GCS backend требует существующий bucket, поэтому сначала отдельный bootstrap с локальным state создаёт State bucket. Затем его имя передаётся в `backend.hcl`, после чего dev-окружение подключается к GCS backend. Для переноса ранее локального state предусмотрен `terraform init -migrate-state`. Два bucket не смешиваются, оба имеют Object Versioning и запрет публичного доступа.
+
+Подробные команды bootstrap и будущего развёртывания находятся в `infrastructure/README.md`. Пример `terraform.tfvars.example` содержит только placeholders. Реальные `.tfvars`, `backend.hcl`, state и `.terraform/` добавлены в `.gitignore`.
+
+**Локальная проверка**
+
+```powershell
+terraform fmt -recursive -check infrastructure
+terraform -chdir=infrastructure/bootstrap/terraform-state init -backend=false
+terraform -chdir=infrastructure/bootstrap/terraform-state validate
+terraform -chdir=infrastructure/environments/dev init -backend=false
+terraform -chdir=infrastructure/environments/dev validate
+```
+
+В текущем окружении Terraform CLI отсутствует, поэтому эти команды не выполнялись. `.terraform.lock.hcl` будет создан после первого успешного `terraform init` и должен быть сохранён в Git.
+
+**Ограничения**
+
+Инфраструктура только описана средствами Terraform. Фактическое развёртывание в GCP не выполнялось, GKE-кластер и CPU/GPU Node Pools не создавались. Remote State backend подготовлен в конфигурации, но реальный bucket не создан и подключение не проверено. Для реального запуска потребуются GCP project, Billing Account, IAM permissions и доступные quotas. GPU availability, совместимость machine type и зоны необходимо проверять отдельно перед включением GPU Node Pool.
