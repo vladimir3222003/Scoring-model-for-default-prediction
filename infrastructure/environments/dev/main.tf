@@ -9,6 +9,7 @@ locals {
     "iam.googleapis.com",
     "serviceusage.googleapis.com",
     "cloudresourcemanager.googleapis.com",
+    "artifactregistry.googleapis.com",
   ])
 }
 
@@ -84,6 +85,20 @@ module "monitoring" {
   project_id       = var.project_id
   cluster_name     = module.kubernetes.cluster_name
   cluster_location = module.kubernetes.cluster_location
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_artifact_registry_repository" "images" {
+  project       = var.project_id
+  location      = var.region
+  repository_id = "${local.name_prefix}-images"
+  format        = "DOCKER"
+  description   = "Docker images for ${local.name_prefix} backend and frontend"
+
+  labels = {
+    environment = var.environment
+  }
 
   depends_on = [google_project_service.apis]
 }

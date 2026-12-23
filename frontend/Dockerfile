@@ -1,5 +1,8 @@
 FROM nginxinc/nginx-unprivileged:1.27-alpine
 
+USER root
+RUN apk upgrade --no-cache
+
 ENV BACKEND_URL="http://backend:8000" \
     NGINX_ENVSUBST_FILTER="^BACKEND_URL$"
 

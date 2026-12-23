@@ -6,7 +6,7 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 COPY requirements-api.txt .
-RUN pip install --no-cache-dir -r requirements-api.txt
+RUN pip install --no-cache-dir pip==26.3.1 -r requirements-api.txt
 
 FROM python:3.13-slim AS runtime
 
@@ -18,7 +18,9 @@ ENV PATH="/opt/venv/bin:$PATH" \
     MODEL_BACKEND="gradient_boosting" \
     DVC_PULL_ON_START="false"
 
-RUN groupadd --gid 10001 appuser && useradd --uid 10001 --gid appuser --create-home appuser
+RUN pip install --no-cache-dir pip==26.3.1 \
+    && rm -rf /usr/local/lib/python3.13/ensurepip \
+    && groupadd --gid 10001 appuser && useradd --uid 10001 --gid appuser --create-home appuser
 
 WORKDIR /app
 

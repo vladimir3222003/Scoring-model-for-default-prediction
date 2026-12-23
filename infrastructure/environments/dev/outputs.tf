@@ -57,3 +57,18 @@ output "monitoring_dashboard_id" {
   description = "Cloud Monitoring dashboard ID"
   value       = module.monitoring.dashboard_id
 }
+
+output "artifact_registry_name" {
+  description = "Artifact Registry Docker repository ID"
+  value       = google_artifact_registry_repository.images.repository_id
+}
+
+output "artifact_registry_location" {
+  description = "Artifact Registry location"
+  value       = google_artifact_registry_repository.images.location
+}
+
+output "artifact_registry_url" {
+  description = "Artifact Registry Docker repository URL"
+  value       = "${google_artifact_registry_repository.images.location}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.images.repository_id}"
+}

@@ -413,3 +413,210 @@ docker compose down
 
 - GKE не может скачать образы из локального Docker Desktop ноутбука. Нужно опубликовать оба образа в Artifact Registry (например `<region>-docker.pkg.dev/<project>/<repo>/pd-default-backend:<tag>`), подставить эти URI в поля `image` в `k8s/backend-deployment.yaml` и `k8s/frontend-deployment.yaml` и задать осмысленный тег версии. Локально в Compose и манифестах используются одинаковые имена `pd-default-backend:latest` и `pd-default-frontend:latest` (`imagePullPolicy: IfNotPresent` — удобно для локальных кластеров вроде minikube/kind).
 - После `kubectl apply` проверить статус выделения внешнего IP у GCE Ingress, правила firewall для health checks от GCP Load Balancer и фактические HTTP-ответы по IP Ingress. Ни `kubectl apply`, ни `terraform apply`, ни подключение к GKE в рамках этапа 3 не выполнялись.
+
+
+## Stage 4 — CI/CD Pipeline
+
+Раздел описывает первую (обязательную) часть этапа 4: расширенный GitHub Actions pipeline `build → test → security → deploy → monitor` для backend (FastAPI + GB/ONNX) и frontend (HTML/CSS/JS + Nginx) с развёртыванием в GKE. Облачные ресурсы, развёртывание в GKE и push образов в удалённый registry из локальной среды в рамках этой задачи не выполнялись.
+
+### Архитектура и назначение файлов в `.github/workflows/`
+
+- `ci.yml` — входная точка для Pull Request в `main` и `feature/stage-4-cicd` (и ручного `workflow_dispatch`). Содержит одну задачу-вызов `build-and-test.yml` и не запускает никаких deployment jobs. Отдельных push-триггеров у него нет, поэтому тесты не дублируются на push.
+- `build-and-test.yml` — переиспользуемый workflow (`workflow_call`) и ручной запуск (`workflow_dispatch`). Выполняет цепочку из трёх jobs:
+  - `build` — однократная сборка обоих Docker-образов с тегом `pd-default-backend:<github.sha>` и `pd-default-frontend:<github.sha>` (неизменяемый тег коммита, не только `latest`), кэширование слоёв BuildKit через `type=gha` с разными `scope=backend` и `scope=frontend`, проверка `docker compose config -q` и лёгкий HTTP smoke test на реально запущенных контейнерах (прямой backend и frontend через прокси Nginx на `BACKEND_URL=http://ci-backend:8000`). Только после успешного smoke тест образы упаковываются через `docker save` в tar и публикуются как GitHub Actions artifacts `pd-default-backend-image` и `pd-default-frontend-image` (`upload-artifact@v4`, `compression-level: 0`, `retention-days: 7`).
+  - `test` (`needs: build`) — Python 3.13, установка CPU-версии PyTorch (`torch==2.11.0` с индекса `download.pytorch.org/whl/cpu`, чтобы не скачивать многогигабайтные CUDA-библиотеки) и существующих файлов зависимостей `requirements-stage1.txt` и `requirements-ci.txt`; `black --check src tests scripts`, `flake8 src tests scripts` и полный `python -m pytest -q` (включая API-тесты, фичи, PSI, валидацию и тесты этапа 1). Длительного переобучения и скачивания новых датасетов нет — тесты используют небольшие синтетические данные из существующих тестовых фикстур.
+  - `security` (`needs: test`) — Bandit, pip-audit и Trivy (подробности ниже). Перед сканированием образов скачивает **те же самые** GitHub Actions artifacts из `build` через `download-artifact@v4` и загружает их командой `docker load` — повторной сборки нет. Ни один из сканеров не настроен на безусловный успех (`exit-code: "1"` у Trivy, стандартные коды возврата у Bandit и pip-audit).
+- `deploy-staging.yml` — автоматическое развёртывание staging при `push` в ветку `feature/stage-4-cicd` и ручной запуск `workflow_dispatch`. Jobs: `ci` (через `workflow_call` → `build-and-test.yml`) → `deploy` (`needs: ci`, GitHub Environment `staging`). Пост-deploy мониторинг выполняется последним шагом внутри этого же job `deploy`.
+- `deploy-production.yml` — автоматическое развёртывание production при `push` в `main`. Jobs: `ci` → `deploy` (`needs: ci`, GitHub Environment `production`), мониторинг — последним шагом того же `deploy` после применения манифестов. Ручной `workflow_dispatch` у production намеренно не включён, чтобы исключить ручной запуск с произвольной ветки не из `main`. Если ветки ещё не слиты в `main`, production workflow физически не может стартовать: файла нет в `.github/workflows/` ветки `main`, а триггер настроен только на `push` в `main`. При слиянии этой ветки в `main` workflow попадёт в `main` и начнёт реагировать на push в `main`.
+- `.github/actions/monitor-deployment/action.yml` (composite action, вне каталога workflows) — общие шаги пост-deploy проверок для staging и production без дублирования YAML. Вызывается через `uses: ./.github/actions/monitor-deployment` шагом внутри job `deploy`, а не отдельным job.
+
+Почему мониторинг вынесен в composite action внутри job `deploy`, а не в отдельный reusable workflow:
+
+1. У job с `uses:` не может быть ключа `environment`, поэтому внешний `monitor` (`uses:`) не видел бы Environment Secrets напрямую. Если же указать `environment` на внутреннем job reusable workflow, это повторное обращение job к `environment: production` может вызвать **второе обязательное одобрение Required Reviewers** в production без необходимости.
+2. Composite action выполняется **шагами внутри того же job `deploy`**, у которого уже задан `environment` (`staging` или `production`). Поэтому environment применяется ровно один раз на весь деплой и мониторинг: Required Reviewers согласуют только один раз, а секреты `secrets.WIF_PROVIDER` и `secrets.WIF_SERVICE_ACCOUNT` напрямую разрешаются из контекста этого окружения при передаче в `inputs` composite action.
+3. Секреты передаются внутри одного job напрямую из контекста `secrets` в `inputs` шага, не записываются в job `outputs` и не передаются между раннерами. Composite action первым шагом проверяет непустоту всех обязательных значений (без печати значений в лог), и только после успешной проверки вызывает `auth@v2`.
+
+Права `GITHUB_TOKEN` по минимуму: верхнеуровнево везде `permissions: contents: read`. Разрешение `id-token: write` выдаётся только job `deploy`, которым нужна OIDC-аутентификация в Google Cloud для публикации образов и `kubectl` (мониторинг использует права и credentials этого же job). Ни один workflow не имеет триггера `pull_request` на deploy, а `ci.yml` вызывает только `build-and-test.yml` — Pull Request физически не может запустить развёртывание.
+
+### Последовательность build → test → deploy → monitor
+
+1. **Build (build once)**: образы собираются ровно один раз на runner с тегом SHA коммита и проходят локальный smoke test на этом же runner. В registry на этом этапе они не публикуются, чтобы неиспытанный или небезопасный код не попадал в Artifact Registry. После успешного smoke test образы сохраняются через `docker save` в два tar-архива и загружаются в GitHub Actions artifacts (`pd-default-backend-image` и `pd-default-frontend-image`, `retention-days: 7` дней — с запасом на выходные и ручное согласование production, при условии что в Settings → Actions лимит хранения артефактов репозитория не ниже 7 дней).
+2. **Test**: lint (`black`, `flake8`) и все существующие тесты `pytest -q`. В `build` также выполняется реальный smoke test собранных контейнеров через `scripts/smoke_test_api.py` (`/health`, `/openapi.json`, `/predict` 200 и 422, при флаге `--frontend` — проверка HTML-формы frontend и запросов через Nginx-прокси). Скрипт написан только на стандартной библиотеке Python, поэтому работает на runner, в локальной среде и не требует дополнительных пакетов.
+3. **Security**: Bandit по `src` и `pip-audit` по `requirements-api.txt`, а также Trivy FS/конфигурации и Trivy двух образов — причём образы скачиваются из artifacts `build` и загружаются через `docker load` без пересборки. Любая ошибка в `build`, `test` или `security` останавливает pipeline до `deploy`.
+4. **Deploy** (обычные jobs внутри `deploy-staging.yml` и `deploy-production.yml`, с явным `environment`):
+   - проверка, что все нужные Variables и Secrets заданы (в лог выводятся только имена отсутствующих настроек, значения не печатаются);
+   - вход в GCP через OIDC `google-github-actions/auth@v2` (`workload_identity_provider` + `service_account`, без JSON-ключей);
+   - `setup-gcloud`, получение учётных данных GKE через `get-gke-credentials` для кластера из `vars.GKE_CLUSTER_NAME` в регионе `vars.GKE_REGION` проекта `vars.GCP_PROJECT_ID`;
+   - `gcloud auth configure-docker` для `${GKE_REGION}-docker.pkg.dev`, затем скачивание тех же двух GitHub Actions artifacts (`download-artifact@v4`), `docker load` загруженных образов, `docker tag` на адреса Artifact Registry и `docker push` — **без повторной сборки**. Так в registry публикуется точно тот образ, который прошёл smoke и Trivy, с неизменяемым тегом `<sha>` в репозиторий `${GKE_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${ARTIFACT_REPOSITORY}/pd-default-backend` и `.../pd-default-frontend`. Артефакты принадлежат тому же запуску workflow (включая reusable workflow), поэтому `download-artifact` без `run-id` скачивает их из текущего run;
+   - применение существующих манифестов этапа 3 с явным перечислением только рабочих файлов (`configmap.yaml`, `backend-service.yaml`, `frontend-service.yaml`, `ingress.yaml` и оба Deployment). Файл `k8s/secret.example.yaml` нигде не применяется (`kubectl apply -f k8s/` не используется). Имена Deployment (`pd-backend`, `pd-frontend`), контейнеров в них (`backend`, `frontend`), Service (`pd-backend`, `pd-frontend`), портов (`8000`, `8080`) и namespace (`default` по умолчанию, переопределяется `vars.K8S_NAMESPACE`) взяты из файлов `k8s/`.
+   - Перед подачей манифестов Deployment на `kubectl apply` строка `image: pd-default-backend:latest` заменяется через `sed` в потоке на SHA-образ из Artifact Registry (сами файлы `k8s/` в репозитории не меняются). После `kubectl apply` скрипт читает реальный `containers[0].image` из Deployment и проверяет, что он в точности равен ожидаемому SHA-тегу.
+5. **Monitor** (шаг composite action `.github/actions/monitor-deployment` в конце того же job `deploy`):
+   - вход в GCP через WIF и получение kubeconfig для GKE;
+   - `kubectl rollout status` для `deployment/pd-backend` и `deployment/pd-frontend` с таймаутом 180 секунд;
+   - проверка, что у обоих Deployment `spec.replicas` равно `readyReplicas`, `updatedReplicas` и `availableReplicas`, а образ в spec оканчивается на тег `:SHA` этого запуска;
+   - вывод списка Deployment и подов (`app=pd-backend`, `app=pd-frontend`);
+   - HTTP-проверки реальных подов через `kubectl port-forward` к ClusterIP Service `service/pd-backend:8000` и `service/pd-frontend:8080` (`scripts/smoke_test_api.py` напрямую к backend и с `--frontend` через frontend Nginx-прокси);
+   - вывод статуса и внешнего IP Ingress `pd-ingress` и Markdown-сводки (образы, число Ready-реплик, результаты HTTP-проверок) в `$GITHUB_STEP_SUMMARY` (вкладка Summary запуска Actions).
+
+`port-forward` выбран как детерминированная проверка сервисов сразу после rollout: он проверяет HTTP-ответы реальных подов за реальными ClusterIP Service, не зависит от того, сколько минут GCP создаёт внешний Load Balancer, и не требует открытия доступа к кластеру со всех IP runner'ов. Внешний IP Ingress при этом выводится в отчёт для последующей проверки доступности снаружи. В ConfigMap `pd-config` по умолчанию `MODEL_BACKEND: "gradient_boosting"` — сохраняется поведение модели по умолчанию.
+
+### Security scanning и vulnerability checking
+
+Инструменты и их роль:
+- **Bandit `1.9.4`** (`bandit -r src`): статический анализ Python-пакета приложения. Проверка блокируется на любых находках Bandit.
+- **pip-audit `2.10.1`** (`pip-audit -r requirements-api.txt`): проверка известных уязвимостей зависимостей реального backend-образа (манифест `requirements-api.txt`, а не старый общий freeze). Любая найденная уязвимость блокирует pipeline, кроме четырёх документированных исключений ниже.
+- **Trivy (`trivy-action@v0.36.0`, Trivy `v0.77.0`)**:
+  - FS/секреты/конфигурации: `scanners: "vuln,secret,misconfig"`, `severity: "HIGH,CRITICAL"`, `exit-code: "1"`, `ignore-unfixed: "true"`;
+  - оба Docker-образа: `scanners: "vuln"`, `severity: "HIGH,CRITICAL"`, `exit-code: "1"`, `ignore-unfixed: "true"`.
+
+Обоснования настроек и исключений (обязательно к прочтению при защите работы):
+
+1. **Почему `ignore-unfixed: "true"` у Trivy**: базовый образ `python:3.13-slim` содержит системные пакеты Debian (например `bsdutils`, `libblkid1`, `dpkg`), для которых в базовом репозитории Debian пока нет исправленных версий. Сканер при этом блокирует все исправимые (`fixed`) уязвимости HIGH и CRITICAL. Неисправленные пакеты ОС обновляются при пересборке базового образа (`python:3.13-slim` регулярно обновляется); контейнеры запускаются не под root с удалёнными Linux capabilities (`drop: ["ALL"]`) и `allowPrivilegeEscalation: false`.
+2. **Что сделано для устранения реальных исправимых уязвимостей, найденных при аудите**:
+   - Во frontend-образе (`nginxinc/nginx-unprivileged:1.27-alpine`) Trivy нашёл десятки исправимых HIGH/CRITICAL пакетов Alpine (OpenSSL, brotli, curl, expat и др.). В `frontend/Dockerfile` добавлен шаг `apk upgrade --no-cache` (под root на время сборки, затем снова `USER 101`).
+   - В системном `pip` базового образа `python:3.13-slim` Trivy нашёл старые vendored-версии `msgpack` и `urllib3`. В `Dockerfile` выполняется обновление `pip` до закреплённой версии `26.3.1` и в builder-venv, и в системном окружении runtime-стадии; удалён неиспользуемый каталог `ensurepip` с устаревшим встроенным wheel.
+3. **Документированные исключения, которые сохранены**:
+   - **`pip-audit`: 4 идентификатора `orjson` (`PYSEC-2026-4403`, `PYSEC-2026-4404`, `PYSEC-2026-4405`, `PYSEC-2026-4406`; алиасы CVE-2026-111182, CVE-2026-111186, CVE-2026-111189, CVE-2026-120506 / GHSA-8w9h-qcf8-jg86, GHSA-gxwc-9pfr-x84p, GHSA-xx49-6mph-j9xm, GHSA-x24x-6cph-g679)**. На момент проверки на PyPI последняя доступная версия — `orjson 3.13.0`, и все перечисленные advisory включают версию 3.13.0 в уязвимые (`fix_versions` пуст), поэтому исправление обновлением пина невозможно физически. По CVSS GitHub Advisory это 2 HIGH (одна `AV:L`, одна `AV:N` для коллизии хеша ключей), 1 CRITICAL (`AV:N`) и 1 MODERATE (у pip-audit в отчёте фигурирует суммарно 8 записей из-за дублирования алиасов в OSV — игнорируются ровно эти 4 ID). Ключевое обоснование риска для нашего проекта: `orjson` попадает в образ **только как транзитивная зависимость DVC** (`dvc-data` и `sqltrie` требуют `orjson`); в `src/` нет ни одного импорта `orjson`, FastAPI настроен на стандартный `json` и не использует `ORJSONResponse`. При стандартном `DVC_PULL_ON_START=false` команда `dvc` вообще не запускается, и вызовов `orjson.loads()`/`dumps()` на входных данных пользователей нет. Условие снятия исключения: как только в PyPI выйдет исправленный релиз `orjson`, обновить зависимость и удалить четыре `--ignore-vuln` из `build-and-test.yml`.
+   - **`.trivyignore.yaml` (`KSV-0014` только для `k8s/backend-deployment.yaml` и `k8s/frontend-deployment.yaml`)**: Trivy проверяет, включён ли `readOnlyRootFilesystem: true`. Он не включён намеренно, потому что режим `DVC_PULL_ON_START=true` записывает скачанные файлы и `.dvc/cache` внутрь `/app`. Компенсирующие меры уже есть: непривилегированный UID (10001 и 101), `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, RollingUpdate с готовностью подов. Исключение указано только для этих двух файлов по `paths` — аналогичная ошибка в любом другом манифесте снова заблокирует pipeline. При желании можно позже включить `readOnlyRootFilesystem: true` с явными `emptyDir`-томами для `/app/data` и кеша — это отдельная задача укрепления K8s.
+   - **`.trivyignore.yaml` (`CVE-2025-47273`, только `purls: ["pkg:pypi/setuptools@70.3.0"]` и с автоистечением `expired_at: 2027-01-31T00:00:00Z`)**: Trivy находит `setuptools 70.3.0` в записи `pip/_vendor/vendor.txt` самого пакетного менеджера `pip` (даже в свежем `pip 26.3.1` внутри его `vendor.txt` указан `setuptools==70.3.0`). В образе ни в `/opt/venv`, ни в системных пакетах модуль `setuptools` фактически не установлен (`import setuptools` падает с `ModuleNotFoundError`, проверено в контейнере) — это метаданные внутренней vendored-копии pip, которую приложение не вызывает. Исключение привязано к точному PURL версии `70.3.0` (при смене версии снова заблокирует) и автоматически истекает 31 января 2027 года.
+   - **Trivy FS `skip-files: "requirements.txt"`**: этот старый UTF-16 файл `requirements.txt` не упоминается и не используется ни в одном Dockerfile, ни в одном workflow, ни в скриптах (проверено поиском по репозиторию). Образ backend собирается по `requirements-api.txt` (проверяется pip-audit и Trivy образа), CI ставит `requirements-ci.txt` и `requirements-stage1.txt`. Старый freeze содержит устаревшие фиксации (`orjson`, `semver 3.1.1`), не относящиеся к собираемым образам; файл не переписывается, чтобы не создавать бинарный UTF-16 diff без пользы.
+
+Чтобы убедиться, что проверки не фиктивные, локально выполнялись и контрольные запуски с флагами строго как в workflow (Trivy `0.77.0`):
+- `pip-audit -r requirements-api.txt` без `--ignore-vuln` завершился кодом `1` (138 пакетов, уязвимости `orjson`); с четырьмя заданными `--ignore-vuln` — кодом `0` (`8 ignored` — дублирующиеся алиасы 4 advisory);
+- `bandit -r src` — `0` находок, код `0`;
+- Trivy FS/secret/misconfig с флагами workflow — код `0`, а контрольный Trivy с `--exit-code 1` без `.trivyignore.yaml` — код `1` (блокирует `KSV-0014`);
+- Trivy образа frontend после `apk upgrade` — `0` уязвимостей HIGH/CRITICAL с фиксом, код `0`;
+- Trivy backend-образа с итоговым `.trivyignore.yaml` — `0` оставшихся уязвимостей, код `0`, а контрольный запуск с намеренно неверным PURL `setuptools@0.0.1` вместо `70.3.0` — код `1` (`CVE-2025-47273` снова заблокировал проверку).
+
+### Что изменено в существующих файлах (и почему)
+
+- `.github/workflows/ci.yml` — раньше запускал `black`, `flake8` и дважды `pytest` (`test_validation.py` отдельно и весь набор снова) на push в `main` и PR. Теперь делегирует проверки единому переиспользуемому `build-and-test.yml` только для PR (без дублирования с push-workflows и без деплоя из PR).
+- `requirements-ci.txt` — добавлен пакет `httpx`: его требует `fastapi.testclient.TestClient` в `tests/test_api.py` (в старом списке стоял `httpx2`, который не заменяет импорт `httpx` для TestClient). Старые строки сохранены.
+- `Dockerfile` и `frontend/Dockerfile` — точечные обновления безопасности пакетов (п. 2 выше), без изменения команд запуска, пользователей, портов и моделей по умолчанию.
+- `tests/stage1/test_neural_network.py` и `scripts/stage1/benchmark.py` — только форматирование `black` (лишние пробелы в конце строк и запятые) и комментарии `# noqa: E402` у импортов после `pytest.importorskip("torch")` (такой же приём уже используется в `tests/stage1/test_onnx_conversion.py`). Без этого штатные проверки `black --check src tests scripts` и `flake8` из существующего CI падают. Логика тестов и benchmark не менялась.
+
+### Минимальное дополнение Terraform: Artifact Registry
+
+В Terraform этапа 2 репозиторий Artifact Registry отсутствовал (был только GCS bucket для ML-артефактов). Добавлено в существующую архитектуру `infrastructure/environments/dev`:
+
+- API `"artifactregistry.googleapis.com"` включено в список `local.api_services` (создаётся через уже существующий `google_project_service.apis`);
+- ресурс `google_artifact_registry_repository.images` формата `DOCKER` в `var.region`, с `repository_id = "${local.name_prefix}-images"` (при `environment = "dev"` и `name_prefix = "pd-default-dev"` это `pd-default-dev-images`, для другого `environment` имя формируется по тому же правилу);
+- outputs `artifact_registry_name`, `artifact_registry_location`, `artifact_registry_url` (готовый URL `<region>-docker.pkg.dev/<project>/<repo>`).
+
+`terraform fmt -recursive -check infrastructure` и `terraform validate` в `environments/dev` пройдены локально (без `init` с сетевыми операциями и без `apply`). Сам ресурс в GCP пока не создан.
+
+---
+
+### Внешняя настройка владельцем GitHub и GCP (не выполнялась в этой задаче)
+
+Ниже перечислены ручные шаги, без которых реальное облачное развёртывание не заработает. Настройку Workload Identity Federation для GitHub (OIDC GitHub → Google Cloud IAM) не стоит путать с Workload Identity на самих узлах GKE (`workload_identity_config` в Terraform кластера): здесь речь о федерации именно для GitHub Actions.
+
+#### 1. Создание Artifact Registry и инфраструктуры в GCP
+
+Владельцу нужно применить Terraform (с настроенным remote state и реальными `terraform.tfvars` / `backend.hcl`):
+
+```bash
+terraform -chdir=infrastructure/environments/dev apply
+# Проверка outputs:
+terraform -chdir=infrastructure/environments/dev output cluster_name
+terraform -chdir=infrastructure/environments/dev output cluster_location
+terraform -chdir=infrastructure/environments/dev output artifact_registry_name
+terraform -chdir=infrastructure/environments/dev output artifact_registry_url
+```
+
+#### 2. Настройка Workload Identity Federation и Service Account для CI (через `gcloud`)
+
+Команды выполняет владелец проекта под своей авторизацией (имена pool/SA примеры, можно выбрать свои):
+
+```bash
+PROJECT_ID="<ваш-project-id>"
+PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+REPO="vladimir3222003/Scoring-model-for-default-prediction"
+POOL="github-actions-pool"
+PROVIDER="github-provider"
+SA_NAME="pd-cicd-deployer"
+SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+REGION="europe-west1"   # region репозитория/кластера
+AR_REPO="$(terraform -chdir=infrastructure/environments/dev output -raw artifact_registry_name)"
+
+gcloud iam workload-identity-pools create "$POOL" \
+  --project="$PROJECT_ID" --location="global" --display-name="GitHub Actions Pool"
+
+gcloud iam workload-identity-pools providers create-oidc "$PROVIDER" \
+  --project="$PROJECT_ID" --location="global" \
+  --workload-identity-pool="$POOL" \
+  --display-name="GitHub Actions OIDC" \
+  --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref" \
+  --attribute-condition="attribute.repository == '${REPO}'" \
+  --issuer-uri="https://token.actions.githubusercontent.com"
+
+gcloud iam service-accounts create "$SA_NAME" \
+  --project="$PROJECT_ID" --display-name="GitHub Actions deployer SA"
+
+# Привязка федерации к Service Account только для этого репозитория
+gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" \
+  --project="$PROJECT_ID" \
+  --role="roles/iam.workloadIdentityUser" \
+  --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/attribute.repository/${REPO}"
+
+# Минимальные рабочие роли: push в конкретный репозиторий Artifact Registry и работа с GKE
+gcloud artifacts repositories add-iam-policy-binding "$AR_REPO" \
+  --project="$PROJECT_ID" --location="$REGION" \
+  --member="serviceAccount:${SA_EMAIL}" --role="roles/artifactregistry.writer"
+
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --member="serviceAccount:${SA_EMAIL}" --role="roles/container.developer"
+```
+
+Пояснения к ролям:
+- `roles/artifactregistry.writer` выдаётся только на конкретный репозиторий (`add-iam-policy-binding` на repository), а не на весь проект.
+- `roles/container.developer` (Kubernetes Engine Developer) выбрана по официальной таблице прав IAM GCP: в ней есть `container.clusters.get`, `container.pods.portForward`, права на Deployments, ConfigMaps, Services и Ingresses, достаточные для наших манифестов и `kubectl port-forward`. Для усиления изоляции между staging и production можно завести два отдельных Service Account (по одному в каждый GitHub Environment `WIF_SERVICE_ACCOUNT`) — workflow уже читают секреты из конкретного окружения.
+- Если при pull образов поды получат `ImagePullBackOff` на приватном Artifact Registry, выдайте сервисному аккаунту узлов из Terraform (`terraform output -raw node_service_account_email`) роль `roles/artifactregistry.reader` на этот же репозиторий (`gcloud artifacts repositories add-iam-policy-binding ...`). Подсеть в Terraform уже имеет `private_ip_google_access = true` и Cloud NAT.
+
+#### 3. GitHub Environments, Secrets и Variables
+
+В настройках репозитория **Settings → Environments** создать два окружения с разными именами:
+
+- `staging` — рекомендуется в **Deployment branches** выбрать ограничение Selected branches: `feature/stage-4-cicd`.
+- `production` — включить **Required reviewers** (владелец или команда ревьюеров): job `deploy` с `environment: production` встанет на паузу до подтверждения человеком, ещё до аутентификации в GCP. В **Deployment branches** указать только `main`.
+
+В каждое окружение (`staging` и `production`) добавить свои значения (Secrets и Variables, а не repository-level, чтобы staging и production не смешивались):
+
+Secrets (окружения):
+- `WIF_PROVIDER` — полное имя провайдера WIF, например `projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider` (ровно строка из `gcloud iam workload-identity-pools providers describe ... --format='value(name)'`);
+- `WIF_SERVICE_ACCOUNT` — email deployer Service Account (`<SA_NAME>@<PROJECT_ID>.iam.gserviceaccount.com`).
+
+Variables (окружения):
+- `GCP_PROJECT_ID` — реальный ID GCP-проекта (значение `var.project_id`);
+- `GKE_REGION` — регион кластера и репозитория (`terraform output cluster_location` / `artifact_registry_location`, в примере Terraform `europe-west1`);
+- `GKE_CLUSTER_NAME` — имя кластера из `terraform output cluster_name` (по Terraform это `<environment-prefix>-gke`, например `pd-default-dev-gke`);
+- `ARTIFACT_REPOSITORY` — ID репозитория из `terraform output artifact_registry_name`;
+- `K8S_NAMESPACE` — необязательно; если Variable не задана или пуста, используется `default` (namespace, в который применяются манифесты `k8s/` без `metadata.namespace`).
+
+Если staging и production разворачиваются на разных кластерах GKE, достаточно указать разные `GKE_CLUSTER_NAME` (и при необходимости `GKE_REGION` и `K8S_NAMESPACE`) в соответствующих GitHub Environments — код workflow менять не нужно. Постоянных Service Account JSON-ключей и других ключей в Secrets не требуется.
+
+#### 4. Доступ GitHub Actions к API GKE (важное ограничение сети из этапа 2)
+
+В Terraform этапа 2 кластер создан с `enable_private_nodes = true`, `enable_private_endpoint = false` и ограничением `master_authorized_networks_config` через переменную `master_authorized_cidr` (валидация запрещает `0.0.0.0/0`). GitHub-hosted runners `ubuntu-latest` имеют динамические внешние IP, и `kubectl` из них не сможет подключиться к API GKE, пока их адреса не входят в разрешённые сети.
+
+Владельцу нужно выбрать один из вариантов и реализовать его отдельно:
+1. Запускать `deploy`-workflow на self-hosted runner внутри доверенной сети/VPC (или за Cloud NAT со статическим внешним IP, добавленным в `master_authorized_cidr`) — наиболее безопасный вариант, для него нужно задать `runs-on` на соответствующий self-hosted runner.
+2. Либо явно расширить разрешённые сети control plane (например статические egress-диапазоны GitHub из `https://api.github.com/meta`) через переменную `master_authorized_cidr` и `terraform apply` владельцем — потребует осознанного решения владельца по сетевой безопасности.
+
+Workflow код это ограничение не обходит и никаких правил firewall/authorized networks автоматически не меняет.
+
+### Что готово в коде, а что требует внешней проверки
+
+Готово и проверено локально:
+- Структура из 5 workflow, триггеры, права `GITHUB_TOKEN`, цепочки `needs`, отсутствие деплоя на PR, SHA-теги образов, отсутствие применения `secret.example.yaml`.
+- Reusable-вызов `build-and-test.yml`, composite action `.github/actions/monitor-deployment`, передача `inputs`/`secrets` и параметров через `env`, синтаксис и типы выражений проверены `actionlint` и статическими проверками. Архитектура build once через GitHub Actions artifacts обеспечивает загрузку и деплой одних и тех же образов без пересборки.
+- Сборка обоих Docker-образов локально, запуск через Compose и HTTP smoke-тесты скриптом `scripts/smoke_test_api.py` (GB и frontend-прокси, 200 и 422).
+- `pytest`, `black`, `flake8`, `Bandit` по `src` и `pip-audit` (полный и с 4 документированными исключениями), реальный прогон Trivy по образам и дереву с теми же флагами, что и в workflow.
+- Terraform `fmt -check` и `validate` с добавленным Artifact Registry.
+
+Требует внешней настройки и проверяется только при реальном запуске:
+- Создание репозитория Artifact Registry в GCP (`terraform apply` владельцем).
+- Создание WIF Pool/Provider и Service Account с IAM-ролями, включая principalSet для OIDC.
+- Заполнение Secrets/Variables в GitHub Environments `staging` и `production` и включение Required Reviewers для `production`.
+- Доступ к API GKE из runner'ов (настройка `master_authorized_cidr` или self-hosted runner) и первичное создание GKE Ingress (создание внешнего GCP Load Balancer занимает несколько минут; проверка внешнего доступа по выданному IP Ingress выполняется после первого реального deploy).
+- Слияние веток в `main` (не выполнялось в рамках задачи) для активации production workflow на ветке `main`. Реального развёртывания в GKE из GitHub Actions на данный момент не происходило, и не следует утверждать, что приложение уже развёрнуто CI.
