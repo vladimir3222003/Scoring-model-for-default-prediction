@@ -28,6 +28,7 @@ data/expectations/gx/uncommitted/
 
 # Terraform
 .terraform/
+**/.terraform/
 *.tfstate
 *.tfstate.*
 *.tfplan
