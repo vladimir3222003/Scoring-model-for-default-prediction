@@ -25,3 +25,7 @@ mlartifacts/
 
 # Great Expectations
 data/expectations/gx/uncommitted/
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
