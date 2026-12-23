@@ -336,3 +336,78 @@ terraform -chdir=infrastructure/environments/dev validate
 **Ограничения**
 
 Инфраструктура только описана средствами Terraform. Фактическое развёртывание в GCP не выполнялось, GKE-кластер и CPU/GPU Node Pools не создавались. Remote State backend подготовлен в конфигурации, но реальный bucket не создан и подключение не проверено. Для реального запуска потребуются GCP project, Billing Account, IAM permissions и доступные quotas. GPU availability, совместимость machine type и зоны необходимо проверять отдельно перед включением GPU Node Pool.
+
+
+## Этап 3. Контейнеризация и оркестрация
+
+**Структура**
+
+- `Dockerfile` — multi-stage образ backend на базе `python:3.13-slim`, запуск от непривилегированного `appuser` (UID 10001).
+- `requirements-api.txt` — runtime-зависимости без PyTorch и CUDA: FastAPI, scikit-learn, CPU-пакет `onnxruntime==1.26.0` и DVC с `dvc-gs` для GCS.
+- `docker/entrypoint.sh` — опциональный `dvc pull` по флагу `DVC_PULL_ON_START`, затем запуск Uvicorn.
+- `frontend/` — простой HTML/CSS/JS-интерфейс и образ на базе `nginxinc/nginx-unprivileged` (порт 8080, UID 101) с reverse proxy к backend.
+- `docker-compose.yml` — сервисы `backend` и `frontend` в сети `pd-network`.
+- `k8s/` — ConfigMap, безопасный пример Secret, Deployments, ClusterIP Services и GCE Ingress.
+
+**Backend и выбор модели (`MODEL_BACKEND`)**
+
+Маршруты FastAPI, Pydantic-схемы `ClientData` и `PredictionResponse` в `src/pd_model/api/app.py` не менялись.
+
+- По умолчанию `MODEL_BACKEND=gradient_boosting` — работает прежняя модель `models/pd_model_gradient_boosting.joblib` через `predict_default` (порог классификатора sklearn по умолчанию).
+- При `MODEL_BACKEND=onnx` используется ONNX FP32 (`mlp_fp32.onnx`) через `onnxruntime` CPU. Переиспользуются существующие `create_features`, `preprocessor.joblib` и `feature_names.json` из этапа 1 (45 признаков после преобразования), а также функции `predict_onnx`, `create_onnx_session`, `load_preprocessor` и `load_metadata` из `pd_model.production.inference`. Логика признаков не дублируется. Порог классификации берётся из `training_metadata.json` (`classification_threshold`, около `0.6238`), а не 0.5, поэтому класс ONNX может отличаться от класса GB для того же клиента — формат ответа при этом одинаковый.
+- Чтобы ONNX inference не требовал PyTorch, импорты `torch` и `build_model` в `src/pd_model/production/inference.py` перенесены внутрь функций, вызываемых только для PyTorch. В backend-образ попадают только нужные для ONNX файлы (`mlp_fp32.onnx`, `preprocessor.joblib`, `feature_names.json`, `training_metadata.json`), без `mlp_best.pt`, PyTorch и CUDA.
+
+**DVC и `dvc pull`**
+
+- По умолчанию `DVC_PULL_ON_START=false` — контейнер сразу запускается с локальными моделями из образа и вообще не вызывает DVC.
+- При `DVC_PULL_ON_START=true` entrypoint последовательно проверяет:
+  1. `dvc remote list`: если remotes не настроены, в stderr выводится понятная диагностика и контейнер завершается с кодом 1. Это важно, потому что обычный `dvc pull` без remote может вернуть код 0 с сообщением `No remote provided...`.
+  2. Выполняется `dvc config --local core.no_scm true`. В образе нет `.git`, а в репозиторном `.dvc/config` включён `autostage = true`: без `no_scm` DVC падает с ошибкой `is not a git repository`. Настройка пишется только в `.dvc/config.local` внутри контейнера (этот файл уже игнорируется в `.dvc/.gitignore`), репозиторный `.dvc/config` и `dvc.lock` не изменяются.
+  3. Если задана переменная `DVC_REMOTE_NAME`, entrypoint проверяет наличие такого remote в списке и запускает `dvc pull -r "$DVC_REMOTE_NAME"`. Если переменная пуста, проверяется default remote (`dvc config core.remote`) и запускается `dvc pull`. Отсутствие default remote тоже выдаёт явную ошибку с подсказкой задать `DVC_REMOTE_NAME` (иначе `dvc pull` без default remote ничего не скачивает, но возвращает успех). Ошибка самого `dvc pull` не скрывается (`set -e`) и прерывает запуск контейнера.
+
+Поддержка GCS обеспечивается пакетами `dvc` и `dvc-gs` в образе. Имя GCS bucket нигде не зашито и не выдумано: remote задаётся владельцем проекта отдельно (например, монтированием `.dvc/config` с секцией `[remote "<name>"]` и `url = gs://<bucket>/dvc`, либо предварительной настройкой remote в локальной копии `.dvc/config` перед сборкой). Credentials и JSON-ключи в образ не копируются и в `.dockerignore` явно исключены.
+
+Ограничения DVC-интеграции:
+- `dvc pull` скачивает кэшируемые артефакты из `dvc.lock` (обе joblib-модели, обработанные CSV, графики и CSV-отчёты стадий), а не только один файл модели. Метрика `reports/metrics.json` в `dvc.yaml` объявлена с `cache: false`, поэтому в DVC remote не хранится и `dvc pull` её не скачивает (на работу `/predict` это не влияет).
+- ONNX-артефакты этапа 1 (`mlp_fp32.onnx`, `preprocessor.joblib` и др.) закоммичены в Git и не входят в `dvc.lock`, поэтому `dvc pull` их не обновляет — в контейнере используются версии из образа. Для их обновления из GCS потребовался бы отдельный процесс публикации артефактов этапа 1 в bucket.
+
+**Docker Compose и связь frontend → backend**
+
+```powershell
+docker compose config
+docker compose build
+docker compose up -d
+docker compose ps
+docker compose logs --tail=100
+docker compose down
+```
+
+- Backend доступен с хоста на `http://localhost:8000` (`/health`, `/docs`, `/openapi.json`, `/predict`).
+- Frontend доступен на `http://localhost:8080`.
+- Браузер отправляет запросы на относительные пути `/predict` и `/health` того же origin, откуда загружена страница. Nginx внутри frontend-контейнера проксирует их на `BACKEND_URL=http://backend:8000`, где `backend` — DNS-имя сервиса Compose во внутренней сети `pd-network` (не `localhost` браузера и не `localhost` контейнера frontend). `BACKEND_URL` подставляется через штатный механизм envsubst Nginx (`20-envsubst-on-templates.sh`) с фильтром `NGINX_ENVSUBST_FILTER`, поэтому переменные самого Nginx (`$uri` и др.) не затрагиваются. В итоговом конфиге Nginx получается статический `proxy_pass http://backend:8000`, дополнительный `resolver` не нужен.
+- Frontend стартует после `condition: service_healthy` backend (healthcheck по `/health` через стандартную библиотеку Python `urllib`, дополнительный curl в slim-образе не нужен). В `docker-compose.yml` нет `version:` (используется актуальный Compose Specification) и нет лишних сервисов.
+
+**Kubernetes-манифесты (`k8s/`)**
+
+- `configmap.yaml`: ConfigMap `pd-config` с не секретными настройками `MODEL_BACKEND`, `DVC_PULL_ON_START` (по умолчанию `false`) и `BACKEND_URL=http://pd-backend:8000`.
+- `secret.example.yaml`: пример Secret с placeholder-значением `REPLACE_WITH_REAL_VALUE`, без реальных данных. К Deployment по умолчанию не подключается, потому что текущему API секреты не нужны. Реальный `k8s/secret.yaml` и `.env` добавлены в `.gitignore`.
+- `backend-deployment.yaml`: 2 реплики, `RollingUpdate` (`maxSurge: 1`, `maxUnavailable: 0`), `containerPort: 8000`, requests `cpu: 250m` / `memory: 512Mi`, limits `cpu: 1` / `memory: 1Gi`, readiness/liveness probes на `/health:8000`, `runAsNonRoot: true` (UID 10001), `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `nodeSelector: node_pool: "cpu"`. Такие запросы помещаются даже в минимальный CPU Node Pool этапа 2 (`e2-standard-2`, минимум 1 узел с 2 vCPU и 8 ГБ RAM, autoscaling до 3 узлов), а label `node_pool: "cpu"` совпадает с label пула в Terraform и не допускает запуск на GPU-узлах.
+- `frontend-deployment.yaml`: 2 реплики, та же стратегия RollingUpdate, `containerPort: 8080`, requests `50m/64Mi`, limits `200m/128Mi`, probes на `/:8080`, `runAsNonRoot: true` (UID 101), `BACKEND_URL` из ConfigMap.
+- `backend-service.yaml` и `frontend-service.yaml`: `ClusterIP` сервисы `pd-backend` (`8000 -> targetPort 8000`, selector `app: pd-backend`) и `pd-frontend` (`8080 -> targetPort 8080`, selector `app: pd-frontend`).
+- `ingress.yaml`: Ingress `networking.k8s.io/v1` с аннотацией `kubernetes.io/ingress.class: "gce"`, без вымышленных `host`, доменов и IP:
+  - `/predict`, `/health`, `/docs` (`Prefix`) и `/openapi.json` (`Exact`) → `pd-backend:8000`;
+  - `/` (`Prefix`) → `pd-frontend:8080`.
+
+Перезапись путей (rewrite) не нужна: GCE Ingress передаёт исходный путь в backend Service, а реальные маршруты FastAPI — `/predict`, `/health`, `/docs`, `/openapi.json`. Даже если запрос к этим путям попадёт на frontend, Nginx проксирует их на тот же `BACKEND_URL` (`http://pd-backend:8000` в кластере) с тем же путём. Обе схемы маршрутизации (Nginx в Compose и GCE Ingress в GKE) используют одинаковые пути. На `/` и backend, и frontend отвечают HTTP 200, что подходит для стандартных проверок живости GCP Load Balancer без дополнительных CRD `BackendConfig`.
+
+**Будущая интеграция GCS через GKE Workload Identity (требует реального GCP, сейчас не выполняется)**
+
+1. Получить реальное имя bucket из Terraform (`infrastructure/modules/storage` → output `bucket_url` / `google_storage_bucket.artifacts.name`). В коде и манифестах имя bucket специально не подставляется заглушкой.
+2. Создать отдельный Google Service Account (GSA) для приложения и выдать ему `roles/storage.objectViewer` только на этот bucket. Сервисному аккаунту узлов из этапа 2 сейчас выдана только роль `roles/container.defaultNodeServiceAccount` (хотя `oauth_scopes` содержат `cloud-platform`, IAM-разрешения на bucket у него нет).
+3. На кластере Workload Identity уже включён (`workload_identity_config` в модуле `kubernetes`). Привязать GSA к выделенному Kubernetes ServiceAccount (KSA) через IAM-binding `roles/iam.workloadIdentityUser` и аннотацию KSA `iam.gke.io/gcp-service-account: <gsa-email>`, а также указать `serviceAccountName` в `backend` Deployment. Для быстрого теста можно вместо этого выдать `roles/storage.objectViewer` сервисному аккаунту узлов (`node_service_account_email` в outputs модуля `kubernetes`), но выделенный GSA с минимальной ролью чище.
+4. Передать в контейнер конфиг с `gs://<реальный-bucket>/...` remote через ConfigMap (смонтировать в `/app/.dvc/config` или использовать отдельный ConfigMap) и включить `DVC_PULL_ON_START=true` (при необходимости `DVC_REMOTE_NAME`). `dvc-gs` через `google-cloud-storage` автоматически использует Application Default Credentials от GKE Metadata Server — ключи в Secret или образе не нужны.
+
+**Что нужно сделать перед реальным запуском в GKE (здесь не выполнялось)**
+
+- GKE не может скачать образы из локального Docker Desktop ноутбука. Нужно опубликовать оба образа в Artifact Registry (например `<region>-docker.pkg.dev/<project>/<repo>/pd-default-backend:<tag>`), подставить эти URI в поля `image` в `k8s/backend-deployment.yaml` и `k8s/frontend-deployment.yaml` и задать осмысленный тег версии. Локально в Compose и манифестах используются одинаковые имена `pd-default-backend:latest` и `pd-default-frontend:latest` (`imagePullPolicy: IfNotPresent` — удобно для локальных кластеров вроде minikube/kind).
+- После `kubectl apply` проверить статус выделения внешнего IP у GCE Ingress, правила firewall для health checks от GCP Load Balancer и фактические HTTP-ответы по IP Ingress. Ни `kubectl apply`, ни `terraform apply`, ни подключение к GKE в рамках этапа 3 не выполнялись.

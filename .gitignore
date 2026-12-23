@@ -36,3 +36,9 @@ data/expectations/gx/uncommitted/
 backend.hcl
 crash.log
 crash.*.log
+
+# Local env and Kubernetes secrets
+.env
+.env.*
+!.env.example
+k8s/secret.yaml

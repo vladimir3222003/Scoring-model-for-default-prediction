@@ -1,17 +1,51 @@
-FROM python:3.13-slim
+FROM python:3.13-slim AS builder
 
 WORKDIR /app
 
-COPY requirements.txt .
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
 
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements-api.txt .
+RUN pip install --no-cache-dir -r requirements-api.txt
 
-COPY pyproject.toml .
-COPY src/ ./src/
-COPY models/ ./models/
+FROM python:3.13-slim AS runtime
 
-RUN pip install --no-cache-dir -e .
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONPATH="/app/src" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    HOME="/home/appuser" \
+    MODEL_BACKEND="gradient_boosting" \
+    DVC_PULL_ON_START="false"
+
+RUN groupadd --gid 10001 appuser && useradd --uid 10001 --gid appuser --create-home appuser
+
+WORKDIR /app
+
+COPY --from=builder /opt/venv /opt/venv
+
+COPY --chown=appuser:appuser src/ ./src/
+COPY --chown=appuser:appuser models/pd_model.joblib models/pd_model_gradient_boosting.joblib ./models/
+COPY --chown=appuser:appuser \
+    models/production/neural_network/mlp_fp32.onnx \
+    models/production/neural_network/preprocessor.joblib \
+    models/production/neural_network/feature_names.json \
+    models/production/neural_network/training_metadata.json \
+    ./models/production/neural_network/
+
+COPY --chown=appuser:appuser dvc.yaml dvc.lock ./
+COPY --chown=appuser:appuser .dvc/config ./.dvc/config
+COPY --chown=appuser:appuser docker/entrypoint.sh ./docker/entrypoint.sh
+
+RUN sed -i 's/\r$//' ./docker/entrypoint.sh && chmod +x ./docker/entrypoint.sh \
+    && mkdir -p /app/data/raw /app/data/processed /app/reports/figures /app/reports/monitoring /app/.dvc/cache /app/.dvc/tmp \
+    && chown -R appuser:appuser /app
+
+USER appuser
 
 EXPOSE 8000
 
-CMD ["uvicorn", "pd_model.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+
+ENTRYPOINT ["./docker/entrypoint.sh"]

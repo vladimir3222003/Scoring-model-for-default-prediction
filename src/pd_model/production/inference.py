@@ -4,14 +4,16 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
-import torch
 from scipy.special import expit
 
 from pd_model.production import TARGET
-from pd_model.production.model import build_model
 
 
 def load_pytorch_model(model_dir, device="cpu"):
+    import torch
+
+    from pd_model.production.model import build_model
+
     model_dir = Path(model_dir)
     with open(model_dir / "mlp_config.json", encoding="utf-8") as file:
         config = json.load(file)
@@ -45,6 +47,8 @@ def load_test_arrays(model_dir, data_path):
 
 
 def predict_pytorch_logits(model, features, device="cpu", batch_size=1024):
+    import torch
+
     features = np.asarray(features, dtype=np.float32)
     outputs = []
     model.eval()

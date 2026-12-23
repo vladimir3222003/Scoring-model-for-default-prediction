@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pd-config
+  labels:
+    app: pd-default
+data:
+  MODEL_BACKEND: "gradient_boosting"
+  DVC_PULL_ON_START: "false"
+  BACKEND_URL: "http://pd-backend:8000"

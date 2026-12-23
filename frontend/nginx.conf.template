@@ -1,0 +1,27 @@
+server {
+    listen 8080;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    location /predict {
+        proxy_pass ${BACKEND_URL};
+    }
+
+    location /health {
+        proxy_pass ${BACKEND_URL};
+    }
+
+    location /docs {
+        proxy_pass ${BACKEND_URL};
+    }
+
+    location /openapi.json {
+        proxy_pass ${BACKEND_URL};
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

@@ -1,0 +1,48 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pd-default-backend:latest
+    environment:
+      MODEL_BACKEND: ${MODEL_BACKEND:-gradient_boosting}
+      DVC_PULL_ON_START: ${DVC_PULL_ON_START:-false}
+      DVC_REMOTE_NAME: ${DVC_REMOTE_NAME:-}
+    ports:
+      - "8000:8000"
+    networks:
+      - pd-network
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  frontend:
+    build:
+      context: ./frontend
+    image: pd-default-frontend:latest
+    environment:
+      BACKEND_URL: http://backend:8000
+    ports:
+      - "8080:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - pd-network
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  pd-network:
+    driver: bridge
