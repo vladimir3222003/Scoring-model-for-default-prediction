@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, feature/stage-4-cicd]
+    branches: [main, feature/stage-4-cicd, feature/stage-5-observability]
   pull_request:
-    branches: [main, feature/stage-4-cicd]
+    branches: [main, feature/stage-4-cicd, feature/stage-5-observability]
   workflow_dispatch:
 
 permissions:

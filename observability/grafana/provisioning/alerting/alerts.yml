@@ -1,0 +1,286 @@
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: pd-default-observability
+    folder: pd-default-alerts
+    interval: 30s
+    rules:
+      - uid: pd-api-unavailable
+        title: Backend metrics endpoint unavailable
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: up{job="backend"}
+              instant: true
+              range: false
+              refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            intervalMs: 15000
+            maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 1
+                    type: lt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              refId: B
+              type: classic_conditions
+            relativeTimeRange:
+              from: 300
+              to: 0
+            intervalMs: 15000
+            maxDataPoints: 43200
+        noDataState: Alerting
+        execErrState: Error
+        for: 30s
+        annotations:
+          summary: Endpoint метрик backend (/metrics) недоступен для scrape
+          description: 'up{job="backend"} равен 0 дольше 30 секунд: Prometheus не получает метрики с /metrics backend. Это проверка только endpoint метрик, а не гарантия доступности /health и успешности /predict — для них выполняйте smoke-тесты и смотрите алерт HTTP 5xx. Проверьте контейнер backend и логи в Loki.'
+        labels:
+          severity: critical
+          component: backend
+      - uid: pd-http-5xx-high
+        title: High HTTP 5xx error ratio (> 5%)
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: (sum(rate(http_requests_total{status=~"5.."}[5m])) or vector(0)) / clamp_min(sum(rate(http_requests_total[5m])), 0.000001)
+              instant: true
+              range: false
+              refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            intervalMs: 15000
+            maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.05
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              refId: B
+              type: classic_conditions
+            relativeTimeRange:
+              from: 300
+              to: 0
+            intervalMs: 15000
+            maxDataPoints: 43200
+        noDataState: OK
+        execErrState: Error
+        for: 2m
+        annotations:
+          summary: Доля HTTP 5xx превышает 5%
+          description: Доля ответов 5xx за 5 минут больше 0.05 в течение 2 минут. Найдите ERROR-логи backend в Loki по метке level="ERROR".
+        labels:
+          severity: critical
+          component: backend
+      - uid: pd-http-latency-high
+        title: High API p95 latency (> 0.5s)
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))
+              instant: true
+              range: false
+              refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            intervalMs: 15000
+            maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.5
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              refId: B
+              type: classic_conditions
+            relativeTimeRange:
+              from: 300
+              to: 0
+            intervalMs: 15000
+            maxDataPoints: 43200
+        noDataState: OK
+        execErrState: Error
+        for: 2m
+        annotations:
+          summary: p95 latency HTTP-запросов выше 0.5 с
+          description: 95-й перцентиль времени ответа за 5 минут превышает 0.5 с дольше 2 минут. Сравните с временем инференса ML и CPU контейнера.
+        labels:
+          severity: warning
+          component: backend
+      - uid: pd-backend-memory-high
+        title: High backend container memory (> 1 GiB)
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: sum(container_memory_working_set_bytes{container_label_com_docker_compose_service="backend"})
+              instant: true
+              range: false
+              refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            intervalMs: 15000
+            maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 1073741824
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              refId: B
+              type: classic_conditions
+            relativeTimeRange:
+              from: 300
+              to: 0
+            intervalMs: 15000
+            maxDataPoints: 43200
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: Потребление памяти контейнером backend превышает 1 GiB
+          description: Working set памяти backend больше 1073741824 байт (1 GiB) дольше 5 минут. Проверьте график памяти в Infrastructure dashboard.
+        labels:
+          severity: warning
+          component: backend
+      - uid: pd-backend-log-errors
+        title: Many ERROR entries in backend logs (> 5 in 5m)
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: loki
+            model:
+              datasource:
+                type: loki
+                uid: loki
+              editorMode: code
+              expr: sum(count_over_time({job="backend",level="ERROR"}[5m]))
+              queryType: instant
+              refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            intervalMs: 15000
+            maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 5
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              refId: B
+              type: classic_conditions
+            relativeTimeRange:
+              from: 300
+              to: 0
+            intervalMs: 15000
+            maxDataPoints: 43200
+        noDataState: OK
+        execErrState: Error
+        for: 0m
+        annotations:
+          summary: Более 5 записей ERROR в логах backend за 5 минут
+          description: В Loki найдено больше 5 логов с label level="ERROR" за 5 минут. Откройте Explore с datasource Loki и фильтром {job="backend", level="ERROR"}.
+        labels:
+          severity: warning
+          component: backend-logs

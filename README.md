@@ -140,6 +140,7 @@ GET     /             Главная страница API
 GET   /health   Проверка работоспособности сервиса
 
 POST  /predict   Получение предсказания модели
+GET   /metrics   Метрики Prometheus для мониторинга
 
 Для локального запуска API:
 
@@ -622,3 +623,68 @@ Workflow код это ограничение не обходит и никак�
 - Заполнение Secrets/Variables в GitHub Environments `staging` и `production` и включение Required Reviewers для `production`.
 - Доступ к API GKE из runner'ов (настройка `master_authorized_cidr` или self-hosted runner) и первичное создание GKE Ingress (создание внешнего GCP Load Balancer занимает несколько минут; проверка внешнего доступа по выданному IP Ingress выполняется после первого реального deploy).
 - Ручной запуск deployment workflows через `workflow_dispatch` после выполнения внешних шагов выше. Даже после слияния веток в `main` deployment автоматически не запускается, так как триггеры `push` из deployment workflow убраны. Реального развёртывания в GKE из GitHub Actions не проводилось и для текущего задания не требуется; приложение развёрнутым CI не считается.
+
+## Этап 5. Observability: метрики, логи, дашборды и алерты
+
+Этап добавляет локальный стек наблюдаемости для Docker Desktop (Windows), не меняя обычный запуск проекта, модели и бизнес-логику `/predict`. Подробный runbook с командами PowerShell, диагностикой инцидентов и проверкой восстановления: [docs/runbooks/observability.md](docs/runbooks/observability.md).
+
+**Компоненты и архитектура**
+
+- **Backend**: в `src/pd_model/api/app.py` добавлены `/metrics` на `prometheus-client==0.27.0` и структурированное JSON-логирование в stdout (UTC `timestamp`, `level`, `service`, `logger`, `message`, а также `method`, шаблонный `path`, `status_code`, `duration_ms`; для ошибок — `error_type` и `exception` без значений локальных переменных). Тело заявки, признаки клиента и query string в логи и labels метрик не пишутся. Дублирующий traceback `uvicorn.error` отбрасывается фильтром `AsgiDuplicateFilter`, поэтому один сбой запроса даёт одну JSON-запись `ERROR`. `/metrics` и штатный `/health` исключены из INFO-логов и HTTP-метрик (`/metrics`) против самошума scrape.
+- **Метрики приложения**: `http_requests_total` (Counter: `method`, `path`, `status`), `http_request_duration_seconds` (Histogram: `method`, `path`), `ml_predictions_total` (Counter), `ml_inference_duration_seconds` (Histogram). Labels низкокардинальные: `path` — шаблон маршрута, для несуществующих URL фиксированное `unmatched`. Доступность измеряется стандартной Gauge `up{job="backend"}` Prometheus.
+- **Сбор метрик**: Prometheus `prom/prometheus:v3.17.0-busybox` скрейпит каждые 15 с `backend`, `cadvisor`, `node-exporter` и сами сервисы мониторинга (`prometheus`, `grafana`, `loki`, `alloy`); retention 7 дней. cAdvisor `ghcr.io/google/cadvisor:0.55.1` (официальный GHCR-образ cAdvisor >= 0.53.0) работает без `privileged: true` (только read-only монтирования); node-exporter `prom/node-exporter:v1.13.1` собирает метрики **Linux VM WSL2**, а не Windows-хоста — панели дашборда помечены явно.
+- **Сбор логов**: `backend (stdout JSON) -> Docker logs -> Grafana Alloy -> Loki -> Grafana` (без Promtail). Alloy `grafana/alloy:v1.23.0` читает через Docker socket только контейнер `backend` текущего Compose-проекта (`discovery.relabel` по labels проекта и сервиса `backend`), парсит JSON и ставит label `level`, оставляя только низкокардинальные labels `job`, `container`, `level`. Стандартный logging driver Docker не меняется, поэтому `docker logs` продолжает работать. Loki `grafana/loki:3.6.24` хранит логи в filesystem storage (schema v13 / TSDB, retention 168h).
+- **Grafana**: `grafana/grafana:12.4.18` с автоматическим provisioning datasources `Prometheus` и `Loki`, двух дашбордов в папке `pd-default` и пяти alert rules в папке `pd-default-alerts`. Ничего вручную создавать в UI не нужно.
+
+**Файлы этапа 5**
+
+- `docker-compose.observability.yml` — отдельный override Compose со всеми сервисами мониторинга и named volumes (`prometheus-data`, `grafana-data`, `loki-data`, `alloy-data`), объединяется с основным `docker-compose.yml` через общую сеть `pd-network`. Порты observability на хосте опубликованы только на `127.0.0.1` (Prometheus `9090`, Grafana `3000`, Loki `3100`, cAdvisor `8081 -> 8080`, node-exporter `9100`, Alloy `12345`). Основной `docker-compose.yml` не изменён.
+- `observability/prometheus/prometheus.yml` — scrape targets и интервалы (`15s`), закомментированный опциональный блок `windows-host` для будущего `windows_exporter` на порту `9182`.
+- `observability/loki/loki-config.yml`, `observability/alloy/config.alloy` — конфигурации Loki и Alloy.
+- `observability/grafana/provisioning/` — datasources, провайдер дашбордов и `alerting/alerts.yml` с правилами.
+- `observability/grafana/dashboards/application.json` и `infrastructure.json` — дашборды `PD Default - Application` (`/d/pd-application`) и `PD Default - Infrastructure` (`/d/pd-infrastructure`).
+- `tests/test_observability.py` — тесты `/metrics`, счётчиков/гистограмм, отсутствия query string в labels, фиксированного `unmatched`, JSON-формата ошибок, HTTP 500 при исключении и фильтра дублей Uvicorn.
+- `requirements-api.txt`, `requirements-ci.txt` — добавлен `prometheus-client==0.27.0`. Legacy UTF-16 `requirements.txt` по-прежнему не используется и не менялся.
+- `.github/workflows/ci.yml` — в список веток триггеров `push` и `pull_request` добавлена `feature/stage-5-observability` (jobs CI и security checks не менялись).
+- `docs/runbooks/observability.md` — runbook с PowerShell-командами.
+
+**Дашборды**
+
+- `PD Default - Application`: доступность backend, всего ML predictions, доля 5xx, HTTP RPS по `status`, p95 HTTP latency, скорость 4xx/5xx, скорость ML predictions, p95/mean времени инференса и панель Loki-логов `ERROR`/`WARNING` для сопоставления ошибок с графиками.
+- `PD Default - Infrastructure`: `up` по всем сервисам, состояние контейнеров по данным cAdvisor, CPU (ядра) и memory working set контейнеров, сетевой трафик контейнеров (rx/tx), а также CPU и память Linux VM WSL2 с явной маркировкой.
+
+**Алерты (Grafana Alerting: PromQL для метрик и LogQL для логов Loki)**
+
+Группа `pd-default-observability` оценивается раз в `30s`; пороги хранятся в `observability/grafana/provisioning/alerting/alerts.yml`.
+
+| Правило | Запрос / условие | `for` / `noDataState` |
+|---|---|---|
+| Backend metrics endpoint unavailable | PromQL `up{job="backend"}` < 1 (доступность scrape `/metrics`) | `30s` / `Alerting` |
+| High HTTP 5xx error ratio (> 5%) | PromQL доля `status=~"5.."` в `http_requests_total` за 5m > `0.05` | `2m` / `OK` |
+| High API p95 latency (> 0.5s) | PromQL p95 `http_request_duration_seconds` за 5m > `0.5` с | `2m` / `OK` |
+| High backend container memory (> 1 GiB) | PromQL `container_memory_working_set_bytes` сервиса `backend` > `1073741824` | `5m` / `OK` |
+| Many ERROR entries in backend logs (> 5 in 5m) | LogQL `sum(count_over_time({job="backend",level="ERROR"}[5m]))` > `5` | `0m` / `OK` |
+
+Правило `pd-api-unavailable` (UID сохранён) проверяет только доступность scrape endpoint `/metrics` для Prometheus (`up{job="backend"}`), а не гарантирует доступность `/health` или успешность `/predict` — их проверяют smoke-тесты и алерт `pd-http-5xx-high`.
+
+Внешние contact points (SMTP, Slack, Telegram и др.) не настраивались и внешняя доставка уведомлений не утверждается: проверяются загрузка правил, оценка (`health = ok`) и реальные переходы состояний в Grafana. Инструкция по отдельному подключению реального contact point — в разделе 7 runbook.
+
+**Локальный запуск (PowerShell)**
+
+```powershell
+docker compose -f docker-compose.yml config -q
+docker compose -f docker-compose.yml -f docker-compose.observability.yml config -q
+docker compose -f docker-compose.yml -f docker-compose.observability.yml build
+docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.observability.yml ps
+```
+
+Адреса: backend `http://localhost:8000` (`/metrics`), frontend `http://localhost:8080`, Prometheus `http://localhost:9090`, Grafana `http://localhost:3000` (`admin`/`admin` для локального стека, переопределяется `GRAFANA_ADMIN_USER`/`GRAFANA_ADMIN_PASSWORD`), Loki API `http://localhost:3100`, cAdvisor `http://localhost:8081`, node-exporter `http://localhost:9100/metrics`, Alloy UI `http://localhost:12345`.
+
+**Что проверено локально**
+
+- Обычный `docker compose config -q` и объединённый `docker compose -f docker-compose.yml -f docker-compose.observability.yml config -q`, а также штатные валидаторы `promtool check config`, Loki `-verify-config` и `alloy validate`.
+- Полный локальный запуск стека: все 7 targets Prometheus в `UP`, datasources в `OK`, оба дашборда и все 5 alert rules автоматически загружены с `health = ok`; PromQL всех панелей и LogQL из runbook возвращают данные.
+- Логи backend доходят в Loki через Alloy с labels `level` и `job`, читаются через datasource Grafana и отфильтровываются по `INFO`/`WARNING`/`ERROR`; переживают пересоздание контейнера backend (хранятся в `loki-data` и индексируются Alloy по positions).
+- Безопасные тесты срабатывания без удаления volumes: (1) остановка и запуск `backend` через `compose stop`/`start` перевели `Backend metrics endpoint unavailable` по цепочке `Normal -> Pending -> Alerting (Firing) -> Normal` с аннотациями истории; (2) временная подача неверного `MODEL_BACKEND` дала реальные 500 на `/predict`, ровно 8 JSON-строк `ERROR` в Loki и `+8` к `http_requests_total{status="500"}`, срабатывание логового алерта; после восстановления `gradient_boosting` `/predict` вернул `200`. После выхода старых ошибок из скользящего окна `5m` все правила вернулись в `Normal`.
+- Terraform apply, GCP, GKE и `kubectl apply` не выполнялись.
