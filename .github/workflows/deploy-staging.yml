@@ -1,9 +1,7 @@
 name: Deploy Staging
 
 on:
-  push:
-    branches: [feature/stage-4-cicd]
-  workflow_dispatch:
+  workflow_dispatch: {}
 
 permissions:
   contents: read

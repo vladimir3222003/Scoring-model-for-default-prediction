@@ -417,17 +417,19 @@ docker compose down
 
 ## Stage 4 — CI/CD Pipeline
 
-Раздел описывает первую (обязательную) часть этапа 4: расширенный GitHub Actions pipeline `build → test → security → deploy → monitor` для backend (FastAPI + GB/ONNX) и frontend (HTML/CSS/JS + Nginx) с развёртыванием в GKE. Облачные ресурсы, развёртывание в GKE и push образов в удалённый registry из локальной среды в рамках этой задачи не выполнялись.
+Раздел описывает первую (обязательную) часть этапа 4: расширенный GitHub Actions pipeline для backend (FastAPI + GB/ONNX) и frontend (HTML/CSS/JS + Nginx). Terraform-конфигурация инфраструктуры GCP подготовлена в `infrastructure/` и проверена локально (`terraform fmt`, `terraform validate`), но реальное создание ресурсов в Google Cloud (`terraform apply`), развёртывание в GKE и push образов в удалённый registry не выполнялись и **не требуются для текущего задания** — аккаунта GCP, проекта, кластера GKE, Artifact Registry и Workload Identity Federation у проекта нет, и создавать их не нужно.
+
+Автоматически без Google Cloud при `push` и Pull Request выполняется полный CI-контур: Docker Build backend и frontend, HTTP smoke tests собранных контейнеров, автоматические тесты (`pytest`) и security scanning (Bandit, pip-audit, Trivy). Оба workflow развёртывания (`deploy-staging.yml` и `deploy-production.yml`) сохранены со всей конфигурацией, манифестами и проверками, но переведены на **только ручной запуск** (`workflow_dispatch`) на случай будущего использования после реальной настройки GCP. Фиктивные GCP variables/secrets и `continue-on-error` не используются.
 
 ### Архитектура и назначение файлов в `.github/workflows/`
 
-- `ci.yml` — входная точка для Pull Request в `main` и `feature/stage-4-cicd` (и ручного `workflow_dispatch`). Содержит одну задачу-вызов `build-and-test.yml` и не запускает никаких deployment jobs. Отдельных push-триггеров у него нет, поэтому тесты не дублируются на push.
+- `ci.yml` — единственная автоматическая входная точка CI при `push` в `main` и `feature/stage-4-cicd`, при Pull Request в эти же ветки, а также ручного `workflow_dispatch`. Содержит одну задачу-вызов reusable `build-and-test.yml` и не содержит никаких deployment jobs. Автоматических push-триггеров в самом `build-and-test.yml` нет, поэтому проверки не дублируются на push.
 - `build-and-test.yml` — переиспользуемый workflow (`workflow_call`) и ручной запуск (`workflow_dispatch`). Выполняет цепочку из трёх jobs:
   - `build` — однократная сборка обоих Docker-образов с тегом `pd-default-backend:<github.sha>` и `pd-default-frontend:<github.sha>` (неизменяемый тег коммита, не только `latest`), кэширование слоёв BuildKit через `type=gha` с разными `scope=backend` и `scope=frontend`, проверка `docker compose config -q` и лёгкий HTTP smoke test на реально запущенных контейнерах (прямой backend и frontend через прокси Nginx на `BACKEND_URL=http://ci-backend:8000`). Только после успешного smoke тест образы упаковываются через `docker save` в tar и публикуются как GitHub Actions artifacts `pd-default-backend-image` и `pd-default-frontend-image` (`upload-artifact@v4`, `compression-level: 0`, `retention-days: 7`).
   - `test` (`needs: build`) — Python 3.13, установка CPU-версии PyTorch (`torch==2.11.0` с индекса `download.pytorch.org/whl/cpu`, чтобы не скачивать многогигабайтные CUDA-библиотеки) и существующих файлов зависимостей `requirements-stage1.txt` и `requirements-ci.txt`; `black --check src tests scripts`, `flake8 src tests scripts` и полный `python -m pytest -q` (включая API-тесты, фичи, PSI, валидацию и тесты этапа 1). Длительного переобучения и скачивания новых датасетов нет — тесты используют небольшие синтетические данные из существующих тестовых фикстур.
   - `security` (`needs: test`) — Bandit, pip-audit и Trivy (подробности ниже). Перед сканированием образов скачивает **те же самые** GitHub Actions artifacts из `build` через `download-artifact@v4` и загружает их командой `docker load` — повторной сборки нет. Ни один из сканеров не настроен на безусловный успех (`exit-code: "1"` у Trivy, стандартные коды возврата у Bandit и pip-audit).
-- `deploy-staging.yml` — автоматическое развёртывание staging при `push` в ветку `feature/stage-4-cicd` и ручной запуск `workflow_dispatch`. Jobs: `ci` (через `workflow_call` → `build-and-test.yml`) → `deploy` (`needs: ci`, GitHub Environment `staging`). Пост-deploy мониторинг выполняется последним шагом внутри этого же job `deploy`.
-- `deploy-production.yml` — автоматическое развёртывание production при `push` в `main`. Jobs: `ci` → `deploy` (`needs: ci`, GitHub Environment `production`), мониторинг — последним шагом того же `deploy` после применения манифестов. Ручной `workflow_dispatch` у production намеренно не включён, чтобы исключить ручной запуск с произвольной ветки не из `main`. Если ветки ещё не слиты в `main`, production workflow физически не может стартовать: файла нет в `.github/workflows/` ветки `main`, а триггер настроен только на `push` в `main`. При слиянии этой ветки в `main` workflow попадёт в `main` и начнёт реагировать на push в `main`.
+- `deploy-staging.yml` — **подготовленный, но только ручной** workflow развёртывания staging (`workflow_dispatch`, без триггера `push` и `pull_request`). Конфигурация и jobs сохранены полностью: `ci` (через `workflow_call` → `build-and-test.yml`) → `deploy` (`needs: ci`, GitHub Environment `staging`), пост-deploy мониторинг — последним шагом job `deploy`. Ручной запуск возможен из вкладки Actions после настройки GCP и заполнения Environment Secrets/Variables; при обычном push он не запускается.
+- `deploy-production.yml` — **подготовленный, но только ручной** workflow развёртывания production (`workflow_dispatch` без `push` и `pull_request`). Jobs: `ci` → `deploy` (`needs: ci`, GitHub Environment `production`, сохранённая защита Required Reviewers в настройках окружения), мониторинг — последним шагом того же `deploy`. При обычном push (включая push в `main` и слияние в `main`) production deployment автоматически не запускается.
 - `.github/actions/monitor-deployment/action.yml` (composite action, вне каталога workflows) — общие шаги пост-deploy проверок для staging и production без дублирования YAML. Вызывается через `uses: ./.github/actions/monitor-deployment` шагом внутри job `deploy`, а не отдельным job.
 
 Почему мониторинг вынесен в composite action внутри job `deploy`, а не в отдельный reusable workflow:
@@ -490,7 +492,7 @@ docker compose down
 
 ### Что изменено в существующих файлах (и почему)
 
-- `.github/workflows/ci.yml` — раньше запускал `black`, `flake8` и дважды `pytest` (`test_validation.py` отдельно и весь набор снова) на push в `main` и PR. Теперь делегирует проверки единому переиспользуемому `build-and-test.yml` только для PR (без дублирования с push-workflows и без деплоя из PR).
+- `.github/workflows/ci.yml` — единый вход CI: делегирует проверки переиспользуемому `build-and-test.yml` при `push` в `main` и `feature/stage-4-cicd`, при Pull Request в эти ветки и по ручному `workflow_dispatch`, без запуска deployment workflows и без дублирования тестов.
 - `requirements-ci.txt` — добавлен пакет `httpx`: его требует `fastapi.testclient.TestClient` в `tests/test_api.py` (в старом списке стоял `httpx2`, который не заменяет импорт `httpx` для TestClient). Старые строки сохранены.
 - `Dockerfile` и `frontend/Dockerfile` — точечные обновления безопасности пакетов (п. 2 выше), без изменения команд запуска, пользователей, портов и моделей по умолчанию.
 - `tests/stage1/test_neural_network.py` и `scripts/stage1/benchmark.py` — только форматирование `black` (лишние пробелы в конце строк и запятые) и комментарии `# noqa: E402` у импортов после `pytest.importorskip("torch")` (такой же приём уже используется в `tests/stage1/test_onnx_conversion.py`). Без этого штатные проверки `black --check src tests scripts` и `flake8` из существующего CI падают. Логика тестов и benchmark не менялась.
@@ -507,9 +509,9 @@ docker compose down
 
 ---
 
-### Внешняя настройка владельцем GitHub и GCP (не выполнялась в этой задаче)
+### Опциональная внешняя настройка для будущего ручного развёртывания (для текущего задания не требуется)
 
-Ниже перечислены ручные шаги, без которых реальное облачное развёртывание не заработает. Настройку Workload Identity Federation для GitHub (OIDC GitHub → Google Cloud IAM) не стоит путать с Workload Identity на самих узлах GKE (`workload_identity_config` в Terraform кластера): здесь речь о федерации именно для GitHub Actions.
+Все шаги ниже относятся только к случаю, если в будущем понадобится запустить вручную подготовленные `deploy-staging.yml` или `deploy-production.yml` через `workflow_dispatch`. Для текущего задания они не выполняются и не нужны: автоматический CI при push и Pull Request (build, smoke tests, pytest, security) работает без них и без GCP. Ниже перечислены ручные шаги, без которых реальное облачное развёртывание не заработает. Настройку Workload Identity Federation для GitHub (OIDC GitHub → Google Cloud IAM) не стоит путать с Workload Identity на самих узлах GKE (`workload_identity_config` в Terraform кластера): здесь речь о федерации именно для GitHub Actions.
 
 #### 1. Создание Artifact Registry и инфраструктуры в GCP
 
@@ -608,7 +610,7 @@ Workflow код это ограничение не обходит и никак�
 ### Что готово в коде, а что требует внешней проверки
 
 Готово и проверено локально:
-- Структура из 5 workflow, триггеры, права `GITHUB_TOKEN`, цепочки `needs`, отсутствие деплоя на PR, SHA-теги образов, отсутствие применения `secret.example.yaml`.
+- Структура из 4 workflow в `.github/workflows/` и composite action мониторинга: автоматический CI на push и PR (`ci.yml` → `build-and-test.yml` без GCP), ручные deployment workflows, права `GITHUB_TOKEN`, цепочки `needs`, SHA-теги образов, отсутствие применения `secret.example.yaml`.
 - Reusable-вызов `build-and-test.yml`, composite action `.github/actions/monitor-deployment`, передача `inputs`/`secrets` и параметров через `env`, синтаксис и типы выражений проверены `actionlint` и статическими проверками. Архитектура build once через GitHub Actions artifacts обеспечивает загрузку и деплой одних и тех же образов без пересборки.
 - Сборка обоих Docker-образов локально, запуск через Compose и HTTP smoke-тесты скриптом `scripts/smoke_test_api.py` (GB и frontend-прокси, 200 и 422).
 - `pytest`, `black`, `flake8`, `Bandit` по `src` и `pip-audit` (полный и с 4 документированными исключениями), реальный прогон Trivy по образам и дереву с теми же флагами, что и в workflow.
@@ -619,4 +621,4 @@ Workflow код это ограничение не обходит и никак�
 - Создание WIF Pool/Provider и Service Account с IAM-ролями, включая principalSet для OIDC.
 - Заполнение Secrets/Variables в GitHub Environments `staging` и `production` и включение Required Reviewers для `production`.
 - Доступ к API GKE из runner'ов (настройка `master_authorized_cidr` или self-hosted runner) и первичное создание GKE Ingress (создание внешнего GCP Load Balancer занимает несколько минут; проверка внешнего доступа по выданному IP Ingress выполняется после первого реального deploy).
-- Слияние веток в `main` (не выполнялось в рамках задачи) для активации production workflow на ветке `main`. Реального развёртывания в GKE из GitHub Actions на данный момент не происходило, и не следует утверждать, что приложение уже развёрнуто CI.
+- Ручной запуск deployment workflows через `workflow_dispatch` после выполнения внешних шагов выше. Даже после слияния веток в `main` deployment автоматически не запускается, так как триггеры `push` из deployment workflow убраны. Реального развёртывания в GKE из GitHub Actions не проводилось и для текущего задания не требуется; приложение развёрнутым CI не считается.

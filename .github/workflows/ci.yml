@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  push:
+    branches: [main, feature/stage-4-cicd]
   pull_request:
     branches: [main, feature/stage-4-cicd]
   workflow_dispatch:
