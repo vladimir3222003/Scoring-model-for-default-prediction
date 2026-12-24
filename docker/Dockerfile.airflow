@@ -1,0 +1,9 @@
+FROM apache/airflow:3.4.1-python3.13
+
+USER airflow
+
+COPY requirements-airflow.txt /home/airflow/requirements-airflow.txt
+
+RUN python -m pip install --no-cache-dir -r /home/airflow/requirements-airflow.txt \
+    && python -m pip check \
+    && rm -f /home/airflow/requirements-airflow.txt

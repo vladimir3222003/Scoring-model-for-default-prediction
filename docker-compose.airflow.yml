@@ -1,0 +1,51 @@
+services:
+  airflow:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.airflow
+    image: pd-default-airflow:3.4.1
+    command: airflow standalone
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__PARALLELISM: "4"
+      AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "2"
+      LOKY_MAX_CPU_COUNT: "2"
+      PYTHONPATH: /opt/project/src
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONIOENCODING: utf-8
+    volumes:
+      - airflow_home:/opt/airflow
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - ./src:/opt/project/src:ro
+      - ./scripts:/opt/project/scripts:ro
+      - ./data:/opt/project/data:ro
+      - ./models:/opt/project/models
+      - ./reports:/opt/project/reports
+    ports:
+      - "127.0.0.1:8082:8080"
+    networks:
+      - pd-network
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/v2/monitor/health', timeout=5)"
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+  backend:
+    image: pd-default-backend:latest
+    volumes:
+      - "./models:/app/models:ro"
+
+volumes:
+  airflow_home:
+
+networks:
+  pd-network:
+    driver: bridge
