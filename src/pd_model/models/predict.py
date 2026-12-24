@@ -95,3 +95,14 @@ def predict_default(df):
         return predict_onnx_default(df)
 
     raise ValueError(f"Неизвестный MODEL_BACKEND: {backend}")
+
+
+def predict_with_model(df, model_name):
+    predictors = {
+        "gradient_boosting": predict_gb,
+        "onnx": predict_onnx_default,
+    }
+    if model_name not in predictors:
+        raise ValueError(f"Неизвестная модель: {model_name}")
+
+    return predictors[model_name](df)

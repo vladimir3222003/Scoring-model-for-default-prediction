@@ -4,14 +4,29 @@ import logging.config
 import os
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 
 import pandas as pd
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from pydantic import BaseModel, ConfigDict, Field
 
 from pd_model.models.predict import predict_default
+from pd_model.monitoring.ab_testing import (
+    MODEL_ARTIFACTS,
+    ModelUnavailableError,
+    build_inference_record,
+    get_ab_settings,
+    get_log_secret_key,
+    get_model_version,
+    run_ab_prediction,
+    write_inference_log,
+)
+from pd_model.monitoring.prometheus_metrics import (
+    ML_PREDICTIONS_BY_MODEL,
+    update_monitoring_gauges,
+)
 
 SERVICE_NAME = os.getenv("SERVICE_NAME", "pd-default-backend")
 STANDARD_METHODS = {
@@ -60,7 +75,13 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": record.getMessage(),
         }
-        for key in ("method", "path", "status_code", "duration_ms"):
+        for key in (
+            "method",
+            "path",
+            "status_code",
+            "duration_ms",
+            "model_variant",
+        ):
             if hasattr(record, key):
                 data[key] = getattr(record, key)
         if record.exc_info:
@@ -129,10 +150,12 @@ async def observe_requests(request: Request, call_next):
     start = time.perf_counter()
     status_code = 500
     exc_info = None
+    model_variant = None
 
     try:
         response = await call_next(request)
         status_code = response.status_code
+        model_variant = response.headers.get("x-model-variant")
         return response
     except Exception:
         exc_info = sys.exc_info()
@@ -159,6 +182,8 @@ async def observe_requests(request: Request, call_next):
                 "status_code": status_code,
                 "duration_ms": round(elapsed * 1000, 2),
             }
+            if model_variant is not None:
+                extra["model_variant"] = model_variant
             if exc_info is not None or status_code >= 500:
                 logger.error("HTTP request failed", extra=extra, exc_info=exc_info)
             elif status_code >= 400:
@@ -216,16 +241,79 @@ def health():
 
 @app.get("/metrics", include_in_schema=False)
 def metrics():
+    update_monitoring_gauges()
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.post("/predict", response_model=PredictionResponse)
-def predict(client: ClientData):
+def predict(client: ClientData, request: Request, response: Response):
+    try:
+        settings = get_ab_settings()
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    log_requested = settings["enabled"] or settings["log_enabled"]
+    if log_requested:
+        try:
+            get_log_secret_key()
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    request_id = request.headers.get("x-request-id", "").strip()
+    if not request_id:
+        request_id = str(uuid.uuid4())
+    if len(request_id) > 128:
+        raise HTTPException(
+            status_code=422, detail="X-Request-ID не должен быть длиннее 128 символов"
+        )
+
     client_data = pd.DataFrame([client.model_dump()])
 
-    with ML_INFERENCE_DURATION.time():
-        result = predict_default(client_data)
+    try:
+        with ML_INFERENCE_DURATION.time():
+            if settings["enabled"]:
+                result, variant = run_ab_prediction(client_data, request_id, settings)
+            else:
+                result = predict_default(client_data)
+                variant = os.getenv("MODEL_BACKEND", "gradient_boosting").lower()
+    except ModelUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc),
+            headers={"X-Model-Variant": exc.variant},
+        ) from exc
+
     ML_PREDICTIONS.inc()
+    model_version = (
+        get_model_version(variant) if variant in MODEL_ARTIFACTS else "unknown"
+    )
+    ML_PREDICTIONS_BY_MODEL.labels(variant, model_version).inc()
+
+    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Model-Variant"] = variant
+    response.headers["X-Model-Version"] = model_version
+
+    if log_requested:
+        log_features = client.model_dump() if settings["log_features_enabled"] else None
+        record = build_inference_record(
+            request_id=request_id,
+            variant=variant,
+            model_version=model_version,
+            result=result,
+            ab_enabled=settings["enabled"],
+            features=log_features,
+        )
+        try:
+            write_inference_log(
+                record,
+                settings["log_path"],
+                max_bytes=settings["log_max_mb"] * 1024 * 1024,
+            )
+        except OSError as exc:
+            logger.warning(
+                f"Не удалось записать inference-лог: {type(exc).__name__}",
+                extra={"model_variant": variant},
+            )
 
     return {
         "prediction": result["predictions"][0],

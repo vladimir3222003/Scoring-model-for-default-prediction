@@ -2,9 +2,17 @@ name: CI
 
 on:
   push:
-    branches: [main, feature/stage-4-cicd, feature/stage-5-observability]
+    branches:
+      - main
+      - feature/stage-4-cicd
+      - feature/stage-5-observability
+      - feature/stage-6-model-monitoring
   pull_request:
-    branches: [main, feature/stage-4-cicd, feature/stage-5-observability]
+    branches:
+      - main
+      - feature/stage-4-cicd
+      - feature/stage-5-observability
+      - feature/stage-6-model-monitoring
   workflow_dispatch:
 
 permissions:

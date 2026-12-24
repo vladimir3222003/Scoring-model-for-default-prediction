@@ -107,6 +107,7 @@ jobs:
           cache-dependency-path: |
             requirements-ci.txt
             requirements-stage1.txt
+            requirements-monitoring.txt
 
       - name: Install dependencies
         run: |
@@ -124,9 +125,19 @@ jobs:
       - name: Run pytest
         run: python -m pytest -q
 
+      # Evidently 0.7.23 несовместим с pandas 3.x backend-а, поэтому его тесты
+      # выполняются в отдельном venv (основной pytest их пропускает через importorskip).
+      - name: Run Evidently tests in isolated environment
+        run: |
+          python -m venv .venv-monitoring
+          .venv-monitoring/bin/python -m pip install --upgrade pip
+          .venv-monitoring/bin/pip install -r requirements-monitoring.txt
+          .venv-monitoring/bin/pip install -e . --no-deps
+          PYTHONPATH=src .venv-monitoring/bin/python -m pytest -q tests/test_drift_evidently.py
+
       - name: Write test summary
         run: |
-          echo "- pytest, Black и Flake8 пройдены (SHA \`${GITHUB_SHA}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- pytest, Evidently tests (isolated venv), Black и Flake8 пройдены (SHA \`${GITHUB_SHA}\`)" >> "$GITHUB_STEP_SUMMARY"
 
   security:
     needs: test

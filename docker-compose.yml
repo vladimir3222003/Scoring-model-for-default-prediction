@@ -8,6 +8,16 @@ services:
       MODEL_BACKEND: ${MODEL_BACKEND:-gradient_boosting}
       DVC_PULL_ON_START: ${DVC_PULL_ON_START:-false}
       DVC_REMOTE_NAME: ${DVC_REMOTE_NAME:-}
+      AB_TEST_ENABLED: ${AB_TEST_ENABLED:-false}
+      AB_MODEL_A: ${AB_MODEL_A:-gradient_boosting}
+      AB_MODEL_B: ${AB_MODEL_B:-onnx}
+      AB_VARIANT_B_SHARE: ${AB_VARIANT_B_SHARE:-0.5}
+      INFERENCE_LOG_ENABLED: ${INFERENCE_LOG_ENABLED:-false}
+      INFERENCE_LOG_FEATURES_ENABLED: ${INFERENCE_LOG_FEATURES_ENABLED:-false}
+      INFERENCE_LOG_MAX_MB: ${INFERENCE_LOG_MAX_MB:-50}
+      MONITORING_LOG_SECRET_KEY: ${MONITORING_LOG_SECRET_KEY:-}
+    volumes:
+      - ./reports/monitoring:/app/reports/monitoring
     ports:
       - "8000:8000"
     networks:

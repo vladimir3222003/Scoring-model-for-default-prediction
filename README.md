@@ -688,3 +688,242 @@ docker compose -f docker-compose.yml -f docker-compose.observability.yml ps
 - Логи backend доходят в Loki через Alloy с labels `level` и `job`, читаются через datasource Grafana и отфильтровываются по `INFO`/`WARNING`/`ERROR`; переживают пересоздание контейнера backend (хранятся в `loki-data` и индексируются Alloy по positions).
 - Безопасные тесты срабатывания без удаления volumes: (1) остановка и запуск `backend` через `compose stop`/`start` перевели `Backend metrics endpoint unavailable` по цепочке `Normal -> Pending -> Alerting (Firing) -> Normal` с аннотациями истории; (2) временная подача неверного `MODEL_BACKEND` дала реальные 500 на `/predict`, ровно 8 JSON-строк `ERROR` в Loki и `+8` к `http_requests_total{status="500"}`, срабатывание логового алерта; после восстановления `gradient_boosting` `/predict` вернул `200`. После выхода старых ошибок из скользящего окна `5m` все правила вернулись в `Normal`.
 - Terraform apply, GCP, GKE и `kubectl apply` не выполнялись.
+
+## Этап 6. Мониторинг дрифта и управление моделями
+
+Этап добавляет обнаружение Data Drift и Prediction Drift через **Evidently AI**, оценку качества модели и её деградации (Model Performance Decay) на реальных истинных метках и **локальное A/B-тестирование** двух обученных моделей проекта. Production-модель по умолчанию остаётся прежней, формат ответа API и метрики этапа 5 не меняются. Подробные команды для Windows PowerShell собраны в [docs/runbooks/model_monitoring.md](docs/runbooks/model_monitoring.md).
+
+### Что такое Data, Prediction и Concept Drift (и почему их нельзя смешивать)
+
+- **Data Drift** — изменение распределения входных признаков `P(X)` (например, выросли кредитные лимиты `LIMIT_BAL` или изменилась структура просрочек `PAY_0` в текущих заявках относительно reference).
+- **Prediction Drift** — изменение распределения предсказаний модели (у нас вероятностей `default_probability`). Может следовать из Data Drift, но сам по себе не доказывает, что модель стала предсказывать хуже.
+- **Concept Drift** — изменение зависимости целевой переменной от признаков `P(y|X)` (например, та же задержка платежа стала реже приводить к дефолту из-за новых условий). Без актуальных **истинных целевых меток** `y` concept drift и деградацию качества невозможно честно подтвердить или опровергнуть.
+- **Model Performance Decay** — фактическое ухудшение метрик качества на размеченном текущем периоде относительно фиксированного размеченного baseline. Это наблюдаемый сигнал возможного concept drift, а не его прямое доказательство во всех сегментах (причиной могут быть также data drift, малый объём окна или порог).
+
+Если истинных меток нет, скрипт считает только Data Drift и Prediction Drift. В отчёте качество помечается как `labels_available = false`, `performance_degradation_detected = null`, `concept_drift_assessment = "not_assessed_no_true_labels"`. В Prometheus метрики качества и флаг деградации в этом случае просто не выгружаются, а не рисуются как нули.
+
+### Архитектура и окружения: почему Evidently в отдельном `.venv-monitoring`
+
+- Код дрифта: `src/pd_model/monitoring/drift.py` + CLI `scripts/run_drift_monitoring.py`.
+- Код качества и сравнения моделей: `src/pd_model/monitoring/quality.py` + CLI `scripts/run_quality_monitoring.py` (без Evidently, работает в основном `.venv`).
+- A/B-маршрутизация, хэш варианта и JSONL inference-лог: `src/pd_model/monitoring/ab_testing.py`, точка интеграции — `src/pd_model/api/app.py`.
+- Метрики Prometheus: `src/pd_model/monitoring/prometheus_metrics.py` (только читает JSON-summary, не импортирует Evidently).
+
+**Важная особенность версий.** В `requirements-api.txt` закреплён `pandas==3.1.1`. Установленный `evidently==0.7.23` имеет в metadata `pandas[parquet]>=1.3.5` без верхней границы, поэтому `pip install --dry-run` проходит без ошибок, но реальный `import evidently` на `pandas 3.1.1` падает (`ImportError: cannot import name 'infer_dtype_from_object'` из `pandas.core.dtypes.common` — приватную функцию удалили в pandas 3.x).
+
+Поэтому `requirements-api.txt` и `requirements-ci.txt` **не изменены**, а Evidently с совместимым `pandas==2.3.3` и `numpy==2.5.5` вынесен в **`requirements-monitoring.txt`** и отдельное окружение **`.venv-monitoring`**. Backend Docker-образ Evidently не получает, API не импортирует его, и на запросе `/predict` тяжёлый анализ никогда не выполняется. Пакет в `requirements-monitoring.txt` дополнительно фиксирует стабильный `wrapt==2.5.2` (без этого пина pip из-за `formulaic` выбирал pre-release `2.6.0.dev1`).
+
+Создание окружений (PowerShell, из корня проекта):
+
+```powershell
+# Основное .venv уже существует; если создаётся с нуля по настройке CI:
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+.\.venv\Scripts\python.exe -m pip install -r requirements-stage1.txt -r requirements-ci.txt -r requirements-api.txt
+.\.venv\Scripts\python.exe -m pip install -e . --no-deps
+
+# Изолированное окружение для Evidently:
+python -m venv .venv-monitoring
+.\.venv-monitoring\Scripts\python.exe -m pip install --upgrade pip
+.\.venv-monitoring\Scripts\python.exe -m pip install -r requirements-monitoring.txt
+.\.venv-monitoring\Scripts\python.exe -m pip install -e . --no-deps
+.\.venv-monitoring\Scripts\python.exe -m pip check
+```
+
+Флаг `--no-deps` при `pip install -e .` в `.venv-monitoring` обязателен: иначе pip может перетащить туда `pandas` 3.x. Маска `.venv-*/` уже есть и в `.gitignore`, и в `.dockerignore`.
+
+### Как запускается Evidently Data Drift и Prediction Drift
+
+Используется актуальный API Evidently 0.7.23 (`from evidently import Report, Dataset, DataDefinition` и `from evidently.metrics import DriftedColumnsCount, ValueDrift`; старых `evidently.report` / `evidently.metric_preset` в этой версии уже нет):
+
+- **Reference** по умолчанию: реальные признаки `data/processed/train.csv`. Для сравнения распределений признаков это фиксированная эталонная выборка (метрики качества на train как доказательство качества нигде не используются).
+- **Current** (три варианта):
+  - по умолчанию `data/processed/test.csv` -> `mode = "offline_holdout_evaluation"`, `is_offline_holdout = true`: явный **offline holdout evaluation**, не production и не online мониторинг;
+  - `--current-path file.csv` -> `mode = "offline_current_csv"`: свой CSV с 23 исходными входными признаками;
+  - `--inference-log reports/monitoring/inference_log.jsonl --variant onnx` -> `mode = "local_inference_log"`: current берётся из локального лога API по выбранному варианту. Для этого при сборе лога нужно явно включить `INFERENCE_LOG_FEATURES_ENABLED=true` и `MONITORING_LOG_SECRET_KEY`. Скрипт проверяет, что в выбранных записях ровно одна `model_version` и что она совпадает с версией локального файла модели (при нескольких версиях в логе нужно указать одну через `--model-version`, при несовпадении с файлом на диске скрипт выходит с кодом `1`, а не смешивает две модели). Reference-вероятности считает эта же модель.
+- **Схема признаков:** по умолчанию 23 исходных входных поля API (`RAW_FEATURES`), без дублирования производными признаками. Передать свой список можно через `--features "LIMIT_BAL,AGE,PAY_0"`. `default.payment.next.month` (target) и `ID` явно запрещены в списке признаков (`ValueError`) и физически не попадают в DataFrame для Evidently; оба датасета проходят через общий `DataDefinition` (категориальные `SEX`, `EDUCATION`, `MARRIAGE` указаны как категории).
+- **По признаку:** Evidently сам выбирает `method` и `threshold`, а флаг `drift_detected` берётся из собственного теста Evidently (`test.id == "drift"`, `status == FAIL`). Мы не сравниваем score с порогом вручную, потому что для p-value тестов дрейф при `score < threshold`, а для расстояний (Wasserstein и т.п.) — при `score > threshold`.
+- **По датасету:** `drift_share` (доля дрейфующих признаков) сравнивается с `drift_share_threshold` (`--drift-share-threshold`, по умолчанию `0.5`, то есть >=50% признаков): `data_drift_detected = (drift_share >= drift_share_threshold)`. Поэтому локальный дрейф одного признака даёт флаг у этого признака в `features`, но не обязательно у всего датасета — оба уровня видны в отчёте.
+- **Prediction Drift** — отдельный `Report` с `ValueDrift(column="default_probability")` на вероятностях модели. Он не смешивается с признаками Data Drift.
+
+Запуск (PowerShell):
+
+```powershell
+# Одиночный offline holdout запуск (по умолчанию до 5000 строк reference, seed=42):
+.\.venv-monitoring\Scripts\python.exe scripts\run_drift_monitoring.py
+
+# Свой current CSV:
+.\.venv-monitoring\Scripts\python.exe scripts\run_drift_monitoring.py --current-path путь\к\current.csv --variant gradient_boosting
+
+# По реальному локальному inference-логу для варианта onnx:
+.\.venv-monitoring\Scripts\python.exe scripts\run_drift_monitoring.py --inference-log reports\monitoring\inference_log.jsonl --variant onnx
+
+# Регулярный запуск с интервалом (например, раз в час; остановка Ctrl+C):
+.\.venv-monitoring\Scripts\python.exe scripts\run_drift_monitoring.py --repeat-seconds 3600
+```
+
+Для регулярного запуска без постоянно открытого терминала можно настроить **Task Scheduler Windows** на однократный запуск: Program/script `<проект>\.venv-monitoring\Scripts\python.exe`, аргументы `scripts\run_drift_monitoring.py`, рабочая папка (`Start in`) — корень проекта. Коды возврата однократного запуска: `0` — расчёт выполнен (независимо от факта дрейфа), `1` — ошибка данных/путей/параметров, `2` — только с флагом `--fail-on-drift` при обнаруженном дрейфе (для CI-гейтов).
+
+Отчёты сохраняются в `reports\monitoring\` (все перечисленные файлы добавлены в `reports\monitoring\.gitignore`):
+
+- `data_drift_report.html` и `prediction_drift_report.html` — интерактивные HTML-отчёты Evidently (`Start-Process .\reports\monitoring\data_drift_report.html`); каждый весит несколько МБ из-за встроенного `plotly.js`;
+- `data_drift_evidently.json` и `prediction_drift_evidently.json` — компактный JSON Evidently (`metrics` и `tests`, без графических виджетов);
+- `drift_summary.json` — итоговый summary последнего запуска для людей и Prometheus (режим, источники, размеры, метрики по каждому признаку, Prediction Drift и блок `quality_assessment` без меток);
+- `drift_history.jsonl` — история запусков (по одной строке на запуск) для последующего анализа трендов.
+
+Фактический реальный прогон на текущих локальных данных (`train.csv` до 5000 строк против `test.csv` 6000 строк, модель `gradient_boosting`) занял около 9 с: `data_drift_detected = false` (`0/23` признаков с дрейфом, `drift_share = 0.0`), `prediction_drift_detected = false` (`Wasserstein distance (normed)` score `≈ 0.0204`, средняя вероятность `0.4259` на reference и `0.4269` на current). Это ожидаемо для стратифицированного случайного train/test split одного датасета и является реальным результатом, а не подставленной цифрой. Чувствительность детектора отдельно проверена на контролируемых сдвигах во временной папке (см. тесты ниже).
+
+### Как запускать оценку качества, Model Performance Decay и Concept Drift
+
+Используются **истинные целевые значения** `default.payment.next.month` и штатные sklearn метрики из `quality.py`:
+
+- `roc_auc` (по вероятностям; если в окне только один класс — честно `None`), `precision`, `recall`, `f1`, `accuracy`, `balanced_accuracy` (`zero_division=0` у precision/recall/f1).
+- **Balanced Accuracy** добавлена из-за дисбаланса классов (~22.1% дефолтов, соотношение примерно 1:3.5): она не позволяет модели, почти всегда предсказывающей «нет дефолта», выглядеть хорошо по одному Accuracy.
+- Пороги бинаризации — штатные пороги реального инференса каждой модели: `0.5` у GB и `0.6238289475` у ONNX MLP (порог MLP подобран на validation по F1). Поэтому ROC-AUC сравнивает ранжирование вероятностей, а остальные метрики показывают реальные бинарные решения модели.
+
+**Корректная фиксированная база сравнения:**
+- Базовые метрики считаются на размеченной **baseline выборке**, текущие — на размеченной **current выборке**, и сравниваются их дельты (`current - baseline`).
+- Проверки блокируют самообман: пустые выборки, отсутствие target, идентичные строки в baseline и current (сравнение через хэши `hash_pandas_object`, ловит и перестановку строк), одинаковый путь `--reference-path` и `--current-path`.
+- Метрики качества на `train` не используются. По умолчанию `test.csv` (6000 holdout-строк, не участвовавших в обучении) делится стратифицированно (`seed=42`) на две **непересекающиеся** половины по 3000 строк. Результат называется `mode = "offline_holdout_evaluation"` и явно обозначен как **offline holdout evaluation**, а не online-мониторинг. Из-за отсутствия даты у UCI-набора такие две случайные половины не являются временными окнами — для проверки реального сдвига во времени передавайте два разных файла прошлого и более позднего периода через `--reference-path` и `--current-path`.
+
+Правило сигнала: флаг `performance_degradation_detected = true` ставится, если падение `roc_auc` или `f1` больше `--drop-threshold` (по умолчанию `0.05`, т.е. 5 процентных пунктов). При этом `concept_drift_assessment` принимает значение `"suspected_concept_drift_due_to_quality_decay"` с пояснением, что это индикатор возможного concept drift, а не исчерпывающее доказательство во всех сегментах; при отсутствии падения выше порога — `"no_quality_decay_detected_on_labeled_sample"`. Без меток всегда `not_assessed_no_true_labels`.
+
+Команды PowerShell (запуск из основного `.venv`, там же доступен `mlflow`):
+
+```powershell
+# Offline holdout: две разные половины test.csv (3000 baseline vs 3000 current)
+.\.venv\Scripts\python.exe scripts\run_quality_monitoring.py
+
+# Два разных размеченных CSV (прошлый период и текущий период):
+.\.venv\Scripts\python.exe scripts\run_quality_monitoring.py --model gradient_boosting --reference-path путь\past_labeled.csv --current-path путь\future_labeled.csv --drop-threshold 0.05
+
+# Метрики по записям inference-лога, когда пришли метки
+# (важно: тот же MONITORING_LOG_SECRET_KEY, что был у API при записи лога):
+$env:MONITORING_LOG_SECRET_KEY = "моя-локальная-фраза"
+.\.venv\Scripts\python.exe scripts\run_quality_monitoring.py --inference-log reports\monitoring\inference_log.jsonl --labels-path labels.csv
+```
+
+Для `--labels-path` CSV должен содержать столбцы `request_id` и `default.payment.next.month` (`request_id` — тот, что API вернул в заголовке `X-Request-ID`; столбец `ID` из датасета UCI не нужен). В логе самих `request_id` в открытом виде нет — там лежит `request_key` = HMAC-SHA256 от `request_id` на ключе `MONITORING_LOG_SECRET_KEY`. Скрипт так же хэширует `request_id` из CSV и сопоставляет по этим хэшам, поэтому ключ на хосте должен совпадать с ключом, который был у API. Если ключ забыт, пустой или не подходит, скрипт падает с ошибкой и кодом `1` и не трогает предыдущий `quality_summary.json`.
+
+Дополнительно скрипт проверяет, что у каждого варианта в оцениваемых записях одна `model_version` (иначе выдаёт ошибку со списком версий; для выбора одной версии есть флаг `--model-version`). Одинаковые повторные записи одного запроса учитываются один раз, а записи одного `request_key` с разными предсказаниями вызывают ошибку. В режиме лога каждый вариант оценивается на своей подвыборке запросов, а не на одинаковых строках.
+
+Результаты сохраняются в `reports\monitoring\quality_summary.json` (для Prometheus и просмотра) и `reports\monitoring\quality_history.jsonl` (история для последующего анализа).
+
+Реальный прогон на текущих данных по разным половинам `test.csv` (GB): baseline ROC-AUC `0.7910` / current `0.7687` (дельта `-0.0223`), F1 `0.5383` -> `0.5215` (дельта `-0.0168`). При стандартном пороге `0.05` `performance_degradation_detected = false` — ухудшения сверх заданного порога на этом offline-срезе не заявляется.
+
+### A/B-тестирование моделей локально
+
+**Модели вариантов:**
+- **A (`gradient_boosting`, control/production default)** — `models/pd_model_gradient_boosting.joblib`, существующий `predict_gb` (sklearn Pipeline, 30 признаков после `create_features`, порог `0.5`). Остаётся моделью по умолчанию при выключенном A/B.
+- **B (`onnx`, challenger)** — реальная FP32 ONNX-версия обученного на этапе 1 MLP: `models/production/neural_network/mlp_fp32.onnx` + `preprocessor.joblib` + `feature_names.json` + `training_metadata.json`, существующий `predict_onnx_default` (те же 23 поля API -> `create_features` -> те же 30 `raw_features` -> 45 признаков препроцессора -> ONNX, порог `0.62382895` из metadata).
+- Фиктивные модели для A/B не создаются. Обе модели уже совместимы по входной схеме (23 поля `ClientData` -> одни и те же 30 признаков) и обе уже включены в `Dockerfile`. В MLflow (`mlflow.db`) Model Registry пуст (`0` зарегистрированных моделей), поэтому второй реестр не создавался: версия модели определяется именем варианта и 12-символьным префиксом SHA-256 файла модели (`model_version`).
+
+**Переменные окружения (PowerShell, задаются до старта uvicorn/compose):**
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
+| `AB_TEST_ENABLED` | `false` | При `false` вызывается штатный `predict_default` (`MODEL_BACKEND`), как в этапе 5 |
+| `AB_MODEL_A` | `gradient_boosting` | Вариант A (`gradient_boosting` или `onnx`) |
+| `AB_MODEL_B` | `onnx` | Вариант B (должен отличаться от A) |
+| `AB_VARIANT_B_SHARE` | `0.5` | Доля трафика на B от `0.0` до `1.0` (на A — `1 - share`) |
+| `INFERENCE_LOG_ENABLED` | `false` | Писать JSONL inference-лог и при выключенном A/B. При `AB_TEST_ENABLED=true` лог пишется всегда |
+| `INFERENCE_LOG_PATH` | `reports/monitoring/inference_log.jsonl` | Путь JSONL-лога |
+| `INFERENCE_LOG_FEATURES_ENABLED` | `false` | Добавлять ли 23 исходных признака в JSONL. По умолчанию `false`: в лог пишутся только ключ запроса, вариант/версия модели, предсказание и вероятность |
+| `INFERENCE_LOG_MAX_MB` | `50` | Максимальный размер файла лога в МБ. При превышении текущий файл переименовывается в `inference_log.jsonl.1` (старый `.1` перезаписывается) |
+| `MONITORING_LOG_SECRET_KEY` | пусто (ключа нет) | Секрет для HMAC-SHA256 ключа запроса `request_key`. Обязателен, если включён A/B или запись лога; иначе API вернёт HTTP `500` до запуска модели |
+
+**Как работает выбор и контракт:**
+- Вариант выбирается детерминированно по `sha256(request_id)` (`choose_variant`): первые 16 hex-символов дают число из `[0, 1)` и сравниваются с `traffic_share_b`. Один и тот же `request_id` **всегда** получает один и тот же вариант при тех же настройках (повторный запрос не перескакивает между моделями).
+- `request_id` берётся из заголовка `X-Request-ID` (не передан — генерируется `uuid4`; длиннее 128 символов — HTTP `422`).
+- **Тело ответа не меняется:** ровно `{"prediction": ..., "default_probability": ...}` (`PredictionResponse`), схема запроса `ClientData` и OpenAPI тоже прежние. Вариант и версия передаются в HTTP-заголовках ответа: `X-Request-ID`, `X-Model-Variant`, `X-Model-Version`.
+- **Что пишется в JSONL-лог.** В открытом виде исходный `request_id` в лог не пишется — только HMAC-SHA256 `request_key` на секрете из `MONITORING_LOG_SECRET_KEY`. Секрет читается только из переменной окружения: он не кладётся в словарь настроек, не передаётся через аргументы командной строки (чтобы не светиться в истории shell и списке процессов) и нигде не печатается. Если секрет не задан, API при включённом логе возвращает HTTP `500` ещё до запуска модели и не создаёт файл (при обычной работе с выключенным логом секрет вообще не нужен, поведение этапа 5 не меняется). Признаки по умолчанию в лог не пишутся; только явное `INFERENCE_LOG_FEATURES_ENABLED=true` добавляет их для локального сбора среза Data Drift. В stdout и Loki признаки по-прежнему не попадают.
+- **Если выбранная модель недоступна:** HTTP `503` с `detail` про конкретный вариант, без скрытого пересчёта через другую модель (чтобы не портить A/B-статистику и не маскировать сбой). `ml_predictions_total` и `ml_predictions_by_model_total` не растут, старый middleware считает это как `http_requests_total{status="503"}` и пишет JSON `ERROR`.
+- **Неверная конфигурация при включённом A/B** (доля вне `[0,1]`, одинаковые A/B, неизвестная модель) -> HTTP `500` с понятным `detail`. При `AB_TEST_ENABLED=false` опечатка в `AB_VARIANT_B_SHARE` игнорируется и production не ломается.
+- Если диск/каталог для inference-лога недоступен (`OSError`), `/predict` всё равно возвращает `200` (ошибка записи лога пишется как `WARNING` без значений признаков).
+- **Автоматического переключения production нет.** Откат: `$env:AB_TEST_ENABLED = "false"` и перезапуск API (или контейнера `backend`).
+
+Включение (PowerShell):
+
+```powershell
+# Секрет нужен любому запуску с включённым логом (HMAC для request_key).
+# Не коммитьте настоящие секреты; для учебного локального запуска задайте свою фразу:
+$env:MONITORING_LOG_SECRET_KEY = "моя-локальная-фраза"
+
+# Вариант 1: напрямую uvicorn на хосте
+$env:AB_TEST_ENABLED = "true"
+$env:AB_VARIANT_B_SHARE = "0.5"
+.\.venv\Scripts\python.exe -m uvicorn pd_model.api.app:app --host 127.0.0.1 --port 8000
+
+# Вариант 2: Docker Compose (при запущенном Docker Desktop, переменная пробрасывается из окружения)
+$env:AB_TEST_ENABLED = "true"
+$env:AB_VARIANT_B_SHARE = "0.5"
+docker compose -f docker-compose.yml up -d --build
+
+# Или с полным стеком observability этапа 5:
+docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d --build
+```
+
+В `docker-compose.yml` для `backend` добавлены безопасные env-дефолты (`AB_TEST_ENABLED:-false` и т.д.) и bind mount `./reports/monitoring:/app/reports/monitoring`, чтобы офлайн-скрипты на хосте и контейнерный API видели одни и те же summary и JSONL-файлы. Smoke-тесты `scripts/smoke_test_api.py` (`/health`, `/predict`, `422` на неверных данных, frontend) продолжают работать без изменений.
+
+### Как сравнивать версии моделей
+
+Два дополнительных режима скрипта `scripts/run_quality_monitoring.py` (запуск из основного `.venv`):
+
+```powershell
+# 1. Обе модели на ОДНОЙ И ТОЙ ЖЕ размеченной выборке (одни и те же строки):
+.\.venv\Scripts\python.exe scripts\run_quality_monitoring.py --compare-models gradient_boosting,onnx
+
+# На своём CSV + запись в существующий MLflow (mlflow.db, эксперимент Model_Monitoring):
+.\.venv\Scripts\python.exe scripts\run_quality_monitoring.py --compare-models gradient_boosting,onnx --eval-path путь\labeled.csv --log-mlflow
+```
+
+Результаты сравнения на общих метриках: `reports\monitoring\ab_comparison.json` (метрики каждой модели, `decision_threshold`, дельты `b_minus_a` и `better_by_roc_auc` с пометкой, что production не переключается), `ab_comparison.csv` (таблица двух строк) и `quality_summary.json` (тоже с метриками обеих моделей). Просмотр в MLflow UI: `.\.venv\Scripts\mlflow.exe ui --backend-store-uri sqlite:///mlflow.db --port 5000` -> `http://127.0.0.1:5000`, эксперимент `Model_Monitoring`. Существующий MLflow Tracking переиспользуется — новый реестр моделей не создаётся.
+
+Реальный результат на полном `test.csv` (6000 строк, совпадает с отчётами этапа 1 до 4 знака):
+
+| Модель | ROC-AUC | Precision | Recall | F1 | Accuracy | Balanced Accuracy | Порог |
+|---|---|---|---|---|---|---|---|
+| Gradient Boosting (A) | 0.7798 | 0.4596 | 0.6255 | 0.5298 | 0.7545 | 0.7083 | 0.5 |
+| ONNX MLP FP32 (B) | 0.7742 | 0.5519 | 0.5124 | 0.5315 | 0.8002 | 0.6972 | 0.6238 |
+
+Модели различаются профилем ошибок: у ONNX чуть выше F1 (`+0.0016`), Precision и Accuracy за счёт высокого порога, но заметно ниже Recall (`-0.1130`) и чуть ниже ROC-AUC (`-0.0056`). Это наглядно показывает, почему нельзя автоматически переключать production по одному эксперименту: выбор зависит от цены пропущенного дефолта (Recall) против цены ложного отказа (Precision).
+
+### Метрики Prometheus и Grafana (без изменения этапа 5)
+
+Старые метрики (`http_requests_total`, `http_request_duration_seconds`, `ml_predictions_total`, `ml_inference_duration_seconds`), дашборды `application.json` и `infrastructure.json`, `prometheus.yml` и все 5 правил в `alerts.yml` не менялись.
+
+Добавлены новые метрики (определены в `prometheus_metrics.py`):
+- `ml_predictions_by_model_total{model_variant, model_version}` — Counter успешных предсказаний по вариантам и версиям (работает и в обычном режиме, и в A/B; по `rate(...[5m])` считается распределение трафика A/B в PromQL).
+- `pd_data_drift_detected`, `pd_data_drift_share`, `pd_prediction_drift_detected` — Gauge по последнему `drift_summary.json`.
+- `pd_drift_report_timestamp_seconds` — Unix-время последнего `drift_summary.json` (`0`, если отчёта ещё нет — позволяет отличить «дрейфа нет» от «отчёта ещё не запускали»).
+- `pd_model_labels_available` (`0`/`1`), `pd_model_quality_metric{model_variant, metric_name, period}`, `pd_model_performance_decay_detected{model_variant}` и `pd_quality_report_timestamp_seconds`. Метрики качества и флаг деградации выставляются **только** при наличии истинных меток; при каждом scrape списки старых label-комбинаций очищаются, чтобы не оставались фантомные значения.
+
+Backend обновляет эти gauges из JSON-summary на scrape `/metrics` (с защитой от повреждённого JSON — он не роняет `/metrics`).
+
+Добавлен **отдельный** дашборд `observability/grafana/dashboards/model_monitoring.json` — **PD Default - Model Monitoring** (`http://localhost:3000/d/pd-model-monitoring` в папке `pd-default`). Он подхватывается существующим провайдером `dashboards.yml` автоматически. Новые alert rules не добавлялись, чтобы offline-проверки не создавали шумных алертов, имитирующих production-инциденты.
+
+### Тестирование, CI и безопасность
+
+- Тесты новых компонентов на маленьких fixtures (`tmp_path`, in-memory генератор с фиксированным `seed` и существующие отслеживаемые модели — скачивание датасета, DVC pull и облако **не нужны**):
+  - `tests/test_drift_evidently.py` — работа Evidently на reference/current, исключение `target` и `ID` и валидация схемы, обнаружение контролируемого сдвига (по отдельным признакам и на уровне датасета при разных `drift_share`), Prediction Drift отдельно, сквозной запуск CLI скрипта (CSV и `--inference-log`). Запускаются в `.venv-monitoring`; в окружении без Evidently штатно пропускаются через `importorskip`.
+  - `tests/test_quality.py` — точные значения всех 6 метрик, невалидные входы, обнаружение деградации и отсутствие ложного флага на независимой выборке, защита от сравнения с самим собой, сравнение моделей на одних строках (в т.ч. настоящих GB и ONNX), статус без меток, join лога с метками через HMAC по `MONITORING_LOG_SECRET_KEY` (без fallback на сырой ID), дедупликация повторов и проверки версий модели.
+  - `tests/test_ab_testing.py` — доля трафика (0, 0.7, 1), стабильность `request_id`, ошибки конфигурации, отсутствие fallback при недоступной модели, HMAC-ключ без сырого ID, выключенные признаки по умолчанию, ротация в один файл `.1` и лимит размера.
+  - `tests/test_ab_api.py` — неизменность контракта ответа и OpenAPI, A/B через API со стабильным `request_id`, `503` без fallback и без роста `ml_predictions_total`, `OSError` лога не ломает ответ, gauges в `/metrics` с учётом наличия меток, а также **сквозной тест с настоящими GB и ONNX моделями без моков**.
+  - `tests/test_quality_script.py` и `tests/test_stage6_config.py` — CLI оценки качества и сравнения моделей, защита путей, сохранение файлов; проверка `ci.yml`, неизменности security-флагов и 4 `pip-audit` исключений, уникальности uid дашбордов и сохранения 5 алертов этапа 5.
+- CI (`.github/workflows/`):
+  - `ci.yml` — в `push` и `pull_request` ветки добавлена `feature/stage-6-model-monitoring`.
+  - `build-and-test.yml` — в `cache-dependency-path` добавлен `requirements-monitoring.txt`; в job `test` после обычного `pytest` добавлен шаг, создающий изолированный `.venv-monitoring` и прогоняющий в нём `tests/test_drift_evidently.py` (поэтому в CI все эти тесты реально выполняются, а не только пропускаются). Black, Flake8, Bandit, `pip-audit -r requirements-api.txt` с прежними 4 `--ignore-vuln` и Trivy остаются в силе без ослаблений.
+- Проверено локально: `black --check src tests scripts`, `flake8 src tests scripts`, `bandit==1.9.4` (`No issues identified`), `pip-audit==2.10.1 -r requirements-api.txt` с CI-флагами (`No known vulnerabilities found`), дополнительно `pip-audit -r requirements-monitoring.txt` (`No known vulnerabilities found` без дополнительных игноров), Trivy `0.77.0` fs (`0` уязвимостей/секретов/misconfig) и Trivy image scan итогового backend-образа с параметрами CI (`0` уязвимостей HIGH/CRITICAL, exit `0`).
+- На живом локальном стеке Docker Compose (`docker compose -f docker-compose.yml -f docker-compose.observability.yml build` и `up -d`) проверены: все 8 контейнеров запущены без рестартов, штатный smoke-тест проходит для `:8000` и для frontend `:8080`, в backend-образе нет Evidently (`pandas==3.1.1`). Проверены оба режима A/B (при выключенном — прежний `predict_default` без секрета; при включённом без секрета — HTTP `500` без файла лога; с секретом — HMAC `request_key`, стабильный выбор варианта и оценка по `labels.csv` с дедупликацией повторов). В Prometheus все 7 targets в `UP`, при `labels_available=false` метрик качества нет, при `true` их значения совпадают с JSON. В Grafana автоматически provisioned все 3 дашборда, у `PD Default - Model Monitoring` 7 панелей, все 6 PromQL-панелей выполняются через `/api/ds/query` с данными, все 5 алертов этапа 5 в `health=ok`, логи идут в Loki без признаков и секрета в полях и labels. В CI `pip-audit` по-прежнему проверяет только `requirements-api.txt` — это прежнее ограничение, которое явно документировано, а не скрыто.
+
+### Ограничения текущей локальной реализации и перенос в production
+
+1. **Локальный и offline-характер.** Режим по умолчанию на `test.csv` — offline holdout evaluation (не online и не облачный production-мониторинг). В UCI датасете нет временной шкалы, поэтому две половины `test.csv` — случайные, а не временные окна. Реальный concept drift проверяется только на будущих размеченных периодах, разделённых во времени.
+2. **Отложенные истинные метки.** Дефолт становится известен только через расчётный горизонт (в задаче — следующий месяц). До прихода меток мы видим только Data Drift и Prediction Drift и прямо пишем `not_assessed_no_true_labels`.
+3. **JSONL-лог и gauges последнего запуска.** Ротация ограничивает размер файла (`50` МБ + один файл `.1`), а запись защищена блокировкой внутри одного процесса. Между несколькими процессами uvicorn или подами Kubernetes блокировки и общего файла нет — для них нужен внешний сервис хранения. Gauges в Prometheus показывают последний batch-файл, поэтому нужно проверять свежесть через `pd_drift_report_timestamp_seconds` и `pd_quality_report_timestamp_seconds`.
+4. **Липкость по `request_id` и границы HMAC.** Стабильность выбора гарантирована для одинакового `request_id`. Для стабильности одного клиента между разными заявками в production нужен другой ключ распределения (псевдоним клиента/договора), а не `request_id`. HMAC скрывает `request_id` от человека без ключа, но человек с доступом к `MONITORING_LOG_SECRET_KEY` при коротких числовых ID может перебрать значения — поэтому секрет хранится отдельно от лога и ротируется вместе с ним.
+5. **Точечные метрики без доверительных интервалов.** Скрипт сравнения не считает p-value разницы моделей и доверительные интервалы: разница `0.0016` по F1 на 6000 строк может быть статистически незначимой. Поэтому сравнение информационное, а решение о смене production принимает человек на большой размеченной выборке.
+6. **Разные штатные пороги моделей.** Метрики классификации (Precision/Recall/F1) отражают и разницу архитектур, и разные штатные пороги (`0.5` против `0.6238`). Средняя предсказанная вероятность GB (`~0.426`) выше базовой доли дефолта (`~0.221`) из-за взвешивания классов при обучении — ROC-AUC это не искажает, но для точного финансового PD потребовалась бы калибровка вероятностей.
+7. **Проверка безопасности dev-зависимостей.** В штатном CI `pip-audit` по-прежнему проверяет только `requirements-api.txt`, а дефолтный Trivy fs (паттерн имени `requirements.txt`, проверено по JSON-отчёту Trivy 0.77.0) не сканирует файлы `requirements-api.txt` / `requirements-ci.txt` / `requirements-monitoring.txt` — поэтому Python-зависимости в проекте и проверяются шагом `pip-audit`. Полный локальный прогон Trivy fs с CI-параметрами дал `0` уязвимостей, `0` секретов и `0` misconfig (exit 0; при локальном запуске исключались только локальные `.venv`, `.venv-monitoring` и `.pytest_cache`). Отдельно самим Trivy vuln проверены все 9 прямых пинов из `requirements-monitoring.txt` — 0 уязвимостей HIGH/CRITICAL. Мы вручную прогнали также `pip-audit -r requirements-monitoring.txt` (без новых игноров) — `No known vulnerabilities found`, хотя в штатный CI-шаг его не добавляли.
+8. **Что нужно для переноса на боевую облачную платформу.** Регистрация версий в managed Model Registry (например Vertex AI Model Registry), управляемое разделение трафика на endpoint (Vertex AI Traffic Split или service mesh/gateway canary с липкостью по субъекту и ручным approval gate), централизованный prediction logging в BigQuery/объектное хранилище через Prediction Logging вместо локального JSONL, batch-поставка истинных меток по `request_id` с контролем доли размеченных и лага меток, запуск наших Python-функций по расписанию в Cloud Run Jobs / Vertex AI Pipelines в собственном контейнере мониторинга (`pandas<3`), экспорт метрик в Managed Prometheus/Cloud Monitoring с алертами на свежесть отчётов и метки. `terraform apply`, облачные деплои и публикация образов в этом этапе не выполнялись.

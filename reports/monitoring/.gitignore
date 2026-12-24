@@ -1,1 +1,13 @@
 /psi_report.csv
+/drift_summary.json
+/drift_history.jsonl
+/quality_summary.json
+/quality_history.jsonl
+/ab_comparison.json
+/ab_comparison.csv
+/inference_log.jsonl
+/inference_log.jsonl.1
+/data_drift_report.html
+/prediction_drift_report.html
+/data_drift_evidently.json
+/prediction_drift_evidently.json

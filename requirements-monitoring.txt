@@ -1,0 +1,12 @@
+# Evidently 0.7.23 несовместим с pandas 3.x из requirements-api.txt.
+# Поэтому мониторинг дрифта запускается в отдельном окружении .venv-monitoring.
+evidently==0.7.23
+pandas==2.3.3
+numpy==2.5.5
+scipy==1.18.1
+scikit-learn==1.9.1
+joblib==1.6.0
+onnxruntime==1.26.0
+# Стабильная версия вместо pre-release, который pip выбирает из-за formulaic.
+wrapt==2.5.2
+pytest==9.2.0
