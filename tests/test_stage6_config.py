@@ -50,8 +50,11 @@ def test_ci_security_gates_not_weakened_and_monitoring_step_added():
 
 def test_requirements_separation_keeps_backend_image_clean():
     api_req = (ROOT / "requirements-api.txt").read_text(encoding="utf-8")
+    ci_req = (ROOT / "requirements-ci.txt").read_text(encoding="utf-8")
     mon_req = (ROOT / "requirements-monitoring.txt").read_text(encoding="utf-8")
     assert "evidently" not in api_req.lower()
+    assert "scikit-learn==1.9.1" in api_req
+    assert "scikit-learn==1.9.1" in ci_req
     assert "evidently==0.7.23" in mon_req
     assert "pandas==2.3.3" in mon_req
 

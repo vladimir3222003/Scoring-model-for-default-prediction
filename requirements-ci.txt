@@ -3,7 +3,7 @@ black
 flake8
 pandas
 numpy
-scikit-learn
+scikit-learn==1.9.1
 joblib
 fastapi
 uvicorn[standard]
