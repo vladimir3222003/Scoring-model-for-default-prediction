@@ -3,10 +3,12 @@ black
 flake8
 pandas
 numpy
-scikit-learn
+scikit-learn==1.9.1
 joblib
 fastapi
 uvicorn[standard]
 pydantic
 httpx2
+httpx
 great-expectations==1.25.0
+prometheus-client==0.27.0

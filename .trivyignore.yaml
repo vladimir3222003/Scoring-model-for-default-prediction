@@ -1,0 +1,17 @@
+# Точечные документированные исключения Trivy (см. README, раздел Stage 4).
+misconfigurations:
+  # KSV-0014: readOnlyRootFilesystem не включён из-за записи при dvc pull;
+  # контейнеры запускаются под non-root с drop: ["ALL"] и allowPrivilegeEscalation: false.
+  - id: KSV-0014
+    paths:
+      - "k8s/backend-deployment.yaml"
+      - "k8s/frontend-deployment.yaml"
+
+vulnerabilities:
+  # CVE-2025-47273: setuptools 70.3.0 встречается только внутри vendor.txt самого pip;
+  # в runtime-окружении pip-venv setuptools не установлен (import setuptools падает).
+  - id: CVE-2025-47273
+    purls:
+      - "pkg:pypi/setuptools@70.3.0"
+    expired_at: 2027-01-31T00:00:00Z
+    statement: "setuptools 70.3.0 is pip-internal vendor metadata, not installed or imported in runtime image"

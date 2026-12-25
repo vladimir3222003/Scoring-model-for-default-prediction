@@ -1,0 +1,27 @@
+project_id  = "your-gcp-project-id"
+region      = "europe-west1"
+environment = "dev"
+
+network_cidr = "10.10.0.0/20"
+pod_cidr     = "10.20.0.0/16"
+service_cidr = "10.30.0.0/20"
+
+master_ipv4_cidr = "172.16.0.0/28"
+# Replace the documentation IP with your trusted public IP or corporate CIDR.
+master_authorized_cidr = "203.0.113.10/32"
+
+storage_bucket_name = "pd-default-dev-ml-artifacts-your-unique-suffix"
+
+cpu_machine_type  = "e2-standard-2"
+cpu_min_nodes     = 1
+cpu_max_nodes     = 3
+node_disk_size_gb = 100
+
+enable_gpu_node_pool  = false
+gpu_machine_type      = "n1-standard-4"
+gpu_accelerator_type  = "nvidia-tesla-t4"
+gpu_accelerator_count = 1
+gpu_min_nodes         = 0
+gpu_max_nodes         = 1
+# Example only. Verify GPU availability and quotas before enabling the pool.
+gpu_node_locations = ["europe-west1-b"]

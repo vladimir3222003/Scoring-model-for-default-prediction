@@ -1,0 +1,5 @@
+# Без constraints Airflow: mlflow-skinny требует cachetools<8, а в constraints Airflow 3.4.1
+# закреплён cachetools==8.0.5. Совместимость проверяется через pip check в Dockerfile.
+mlflow==3.18.0
+matplotlib==3.11.2
+great-expectations==1.25.0

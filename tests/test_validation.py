@@ -1,7 +1,25 @@
+import shutil
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
+import pd_model.data.validation as validation_module
 from pd_model.data.validation import validate_data
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def isolated_expectations_dir(tmp_path, monkeypatch):
+    source_dir = PROJECT_ROOT / "data" / "expectations"
+    copy_dir = tmp_path / "expectations"
+    shutil.copytree(
+        source_dir,
+        copy_dir,
+        ignore=shutil.ignore_patterns("validations", "__pycache__"),
+    )
+    monkeypatch.setattr(validation_module, "EXPECTATIONS_DIR", copy_dir)
 
 
 @pytest.fixture

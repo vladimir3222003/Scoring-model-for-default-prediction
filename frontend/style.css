@@ -1,0 +1,85 @@
+body {
+    margin: 0;
+    font-family: Arial, sans-serif;
+    background: #f4f6f8;
+    color: #1f2933;
+}
+
+.container {
+    max-width: 900px;
+    margin: 32px auto;
+    padding: 24px;
+    background: #ffffff;
+    border-radius: 10px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+
+.status {
+    color: #52606d;
+}
+
+.status span.ok {
+    color: #1b7f3b;
+    font-weight: bold;
+}
+
+.status span.fail {
+    color: #b3261e;
+    font-weight: bold;
+}
+
+.grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 12px;
+    margin-bottom: 20px;
+}
+
+label {
+    display: flex;
+    flex-direction: column;
+    font-size: 14px;
+    font-weight: bold;
+}
+
+input {
+    margin-top: 4px;
+    padding: 8px;
+    border: 1px solid #cbd2d9;
+    border-radius: 6px;
+    font-size: 14px;
+}
+
+button {
+    padding: 10px 20px;
+    font-size: 15px;
+    color: #ffffff;
+    background: #2563eb;
+    border: none;
+    border-radius: 6px;
+    cursor: pointer;
+}
+
+button:disabled {
+    background: #93c5fd;
+    cursor: wait;
+}
+
+.card {
+    margin-top: 20px;
+    padding: 16px;
+    background: #f0fdf4;
+    border: 1px solid #86efac;
+    border-radius: 8px;
+}
+
+.card.error {
+    background: #fef2f2;
+    border-color: #fca5a5;
+}
+
+pre {
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 8px 0 0;
+}

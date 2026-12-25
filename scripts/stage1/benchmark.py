@@ -16,7 +16,7 @@ from pd_model.production import MODEL_DIR, PROJECT_ROOT, REPORTS_DIR, save_json
 from pd_model.production.inference import (
     create_onnx_session,
     load_pytorch_model,
-    load_test_arrays
+    load_test_arrays,
 )
 
 
@@ -58,7 +58,7 @@ def get_hardware_info():
                 ".".join(map(str, properties.major_minor))
                 if hasattr(properties, "major_minor")
                 else f"{properties.major}.{properties.minor}"
-            )
+            ),
         }
 
     return {

@@ -1,0 +1,234 @@
+name: Build, Test and Security
+
+on:
+  workflow_call: {}
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BACKEND_IMAGE: pd-default-backend:${{ github.sha }}
+  FRONTEND_IMAGE: pd-default-frontend:${{ github.sha }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true
+          tags: ${{ env.BACKEND_IMAGE }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          load: true
+          tags: ${{ env.FRONTEND_IMAGE }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+      - name: Check built image sizes
+        run: docker images --filter "reference=pd-default-*"
+
+      - name: Validate docker-compose.yml
+        run: docker compose config -q
+
+      - name: Smoke test built containers
+        run: |
+          docker network create pd-ci-smoke
+          docker run -d --name ci-backend --network pd-ci-smoke \
+            -p 127.0.0.1:8000:8000 "${BACKEND_IMAGE}"
+          docker run -d --name ci-frontend --network pd-ci-smoke \
+            -e BACKEND_URL=http://ci-backend:8000 \
+            -p 127.0.0.1:8080:8080 "${FRONTEND_IMAGE}"
+          python3 scripts/smoke_test_api.py http://127.0.0.1:8000
+          python3 scripts/smoke_test_api.py http://127.0.0.1:8080 --frontend
+
+      - name: Save tested backend image archive
+        run: docker save "${BACKEND_IMAGE}" -o "${{ runner.temp }}/pd-default-backend.tar"
+
+      - name: Save tested frontend image archive
+        run: docker save "${FRONTEND_IMAGE}" -o "${{ runner.temp }}/pd-default-frontend.tar"
+
+      - name: Upload tested backend image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pd-default-backend-image
+          path: ${{ runner.temp }}/pd-default-backend.tar
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload tested frontend image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pd-default-frontend-image
+          path: ${{ runner.temp }}/pd-default-frontend.tar
+          retention-days: 7
+          compression-level: 0
+
+      - name: Show container logs on smoke failure
+        if: failure()
+        run: |
+          docker logs ci-backend || true
+          docker logs ci-frontend || true
+
+      - name: Stop smoke test containers
+        if: always()
+        run: |
+          docker rm -f ci-backend ci-frontend || true
+          docker network rm pd-ci-smoke || true
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements-ci.txt
+            requirements-stage1.txt
+            requirements-monitoring.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements-stage1.txt -r requirements-ci.txt
+          pip install -e . --no-deps
+
+      - name: Check formatting with Black
+        run: python -m black --check src tests scripts
+
+      - name: Check code with Flake8
+        run: python -m flake8 src tests scripts --max-line-length=88 --extend-ignore=E203,W503
+
+      - name: Run pytest
+        run: python -m pytest -q
+
+      # Evidently 0.7.23 несовместим с pandas 3.x backend-а, поэтому его тесты
+      # выполняются в отдельном venv (основной pytest их пропускает через importorskip).
+      - name: Run Evidently tests in isolated environment
+        run: |
+          python -m venv .venv-monitoring
+          .venv-monitoring/bin/python -m pip install --upgrade pip
+          .venv-monitoring/bin/pip install -r requirements-monitoring.txt
+          .venv-monitoring/bin/pip install -e . --no-deps
+          PYTHONPATH=src .venv-monitoring/bin/python -m pytest -q tests/test_drift_evidently.py
+
+      - name: Write test summary
+        run: |
+          echo "- pytest, Evidently tests (isolated venv), Black и Flake8 пройдены (SHA \`${GITHUB_SHA}\`)" >> "$GITHUB_STEP_SUMMARY"
+
+  security:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install security scanners
+        run: pip install bandit==1.9.4 pip-audit==2.10.1
+
+      - name: Bandit static analysis
+        run: bandit -r src
+
+      # Исключены только 4 уязвимости orjson без исправленной версии на PyPI
+      # (транзитивная зависимость DVC, API её не вызывает — см. README, Stage 4).
+      # Любые другие уязвимости pip-audit по-прежнему блокируют job.
+      - name: pip-audit dependency vulnerability check
+        run: |
+          pip-audit -r requirements-api.txt \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
+
+      - name: Download tested backend image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pd-default-backend-image
+          path: ${{ runner.temp }}/pd-default-backend-image
+
+      - name: Download tested frontend image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pd-default-frontend-image
+          path: ${{ runner.temp }}/pd-default-frontend-image
+
+      - name: Load exact tested images without rebuild
+        run: |
+          docker load -i "${{ runner.temp }}/pd-default-backend-image/pd-default-backend.tar"
+          docker load -i "${{ runner.temp }}/pd-default-frontend-image/pd-default-frontend.tar"
+          docker image inspect "${BACKEND_IMAGE}" "${FRONTEND_IMAGE}" --format '{{.RepoTags}}'
+
+      # requirements.txt — неиспользуемый legacy freeze (UTF-16); реальный
+      # dependency manifest backend-образа — requirements-api.txt (проверяется выше).
+      - name: Trivy filesystem, secret and config scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: "v0.77.0"
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "vuln,secret,misconfig"
+          severity: "HIGH,CRITICAL"
+          ignore-unfixed: "true"
+          skip-files: "requirements.txt"
+          trivyignores: ".trivyignore.yaml"
+          exit-code: "1"
+          format: "table"
+
+      - name: Trivy backend image scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: "v0.77.0"
+          scan-type: "image"
+          image-ref: ${{ env.BACKEND_IMAGE }}
+          scanners: "vuln"
+          severity: "HIGH,CRITICAL"
+          ignore-unfixed: "true"
+          trivyignores: ".trivyignore.yaml"
+          exit-code: "1"
+          format: "table"
+
+      - name: Trivy frontend image scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: "v0.77.0"
+          scan-type: "image"
+          image-ref: ${{ env.FRONTEND_IMAGE }}
+          scanners: "vuln"
+          severity: "HIGH,CRITICAL"
+          ignore-unfixed: "true"
+          trivyignores: ".trivyignore.yaml"
+          exit-code: "1"
+          format: "table"
+
+      - name: Write security summary
+        run: |
+          echo "- Security checks пройдены: Bandit, pip-audit и Trivy (HIGH/CRITICAL)" >> "$GITHUB_STEP_SUMMARY"

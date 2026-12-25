@@ -1,0 +1,124 @@
+name: Deploy Production
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/build-and-test.yml
+
+  deploy:
+    needs: ci
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      BACKEND_IMAGE: ${{ vars.GKE_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.ARTIFACT_REPOSITORY }}/pd-default-backend:${{ github.sha }}
+      FRONTEND_IMAGE: ${{ vars.GKE_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.ARTIFACT_REPOSITORY }}/pd-default-frontend:${{ github.sha }}
+      LOCAL_BACKEND_IMAGE: pd-default-backend:${{ github.sha }}
+      LOCAL_FRONTEND_IMAGE: pd-default-frontend:${{ github.sha }}
+      K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check production configuration
+        env:
+          CHECK_GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          CHECK_GKE_REGION: ${{ vars.GKE_REGION }}
+          CHECK_GKE_CLUSTER_NAME: ${{ vars.GKE_CLUSTER_NAME }}
+          CHECK_ARTIFACT_REPOSITORY: ${{ vars.ARTIFACT_REPOSITORY }}
+          CHECK_WIF_PROVIDER: ${{ secrets.WIF_PROVIDER }}
+          CHECK_WIF_SERVICE_ACCOUNT: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+        run: |
+          missing=0
+          for name in CHECK_GCP_PROJECT_ID CHECK_GKE_REGION CHECK_GKE_CLUSTER_NAME \
+            CHECK_ARTIFACT_REPOSITORY CHECK_WIF_PROVIDER CHECK_WIF_SERVICE_ACCOUNT; do
+            value="${!name}"
+            if [ -z "$value" ]; then
+              echo "::error::Не задан секрет или Variable для environment production: ${name#CHECK_}"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Get GKE credentials
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ vars.GKE_CLUSTER_NAME }}
+          location: ${{ vars.GKE_REGION }}
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Configure Docker auth for Artifact Registry
+        run: gcloud auth configure-docker "${{ vars.GKE_REGION }}-docker.pkg.dev" --quiet
+
+      - name: Download tested backend image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pd-default-backend-image
+          path: ${{ runner.temp }}/pd-default-backend-image
+
+      - name: Download tested frontend image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pd-default-frontend-image
+          path: ${{ runner.temp }}/pd-default-frontend-image
+
+      - name: Push exact tested images to Artifact Registry without rebuild
+        run: |
+          docker load -i "${{ runner.temp }}/pd-default-backend-image/pd-default-backend.tar"
+          docker load -i "${{ runner.temp }}/pd-default-frontend-image/pd-default-frontend.tar"
+          docker tag "${LOCAL_BACKEND_IMAGE}" "${BACKEND_IMAGE}"
+          docker tag "${LOCAL_FRONTEND_IMAGE}" "${FRONTEND_IMAGE}"
+          docker push "${BACKEND_IMAGE}"
+          docker push "${FRONTEND_IMAGE}"
+
+      - name: Apply Kubernetes manifests with SHA-tagged images
+        run: |
+          NS="${K8S_NAMESPACE:-default}"
+          kubectl apply -n "$NS" \
+            -f k8s/configmap.yaml \
+            -f k8s/backend-service.yaml \
+            -f k8s/frontend-service.yaml \
+            -f k8s/ingress.yaml
+
+          sed "s|image: pd-default-backend:latest|image: ${BACKEND_IMAGE}|g" \
+            k8s/backend-deployment.yaml | kubectl apply -n "$NS" -f -
+          sed "s|image: pd-default-frontend:latest|image: ${FRONTEND_IMAGE}|g" \
+            k8s/frontend-deployment.yaml | kubectl apply -n "$NS" -f -
+
+          b_image=$(kubectl get deployment pd-backend -n "$NS" -o jsonpath='{.spec.template.spec.containers[0].image}')
+          f_image=$(kubectl get deployment pd-frontend -n "$NS" -o jsonpath='{.spec.template.spec.containers[0].image}')
+          echo "Deployment pd-backend image: $b_image"
+          echo "Deployment pd-frontend image: $f_image"
+          [ "$b_image" = "$BACKEND_IMAGE" ]
+          [ "$f_image" = "$FRONTEND_IMAGE" ]
+
+      - name: Post-deploy monitoring and HTTP smoke tests
+        uses: ./.github/actions/monitor-deployment
+        with:
+          wif-provider: ${{ secrets.WIF_PROVIDER }}
+          wif-service-account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+          project-id: ${{ vars.GCP_PROJECT_ID }}
+          region: ${{ vars.GKE_REGION }}
+          cluster-name: ${{ vars.GKE_CLUSTER_NAME }}
+          namespace: ${{ vars.K8S_NAMESPACE || 'default' }}
+          image-sha: ${{ github.sha }}

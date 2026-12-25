@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Скоринг дефолта по кредитной карте</title>
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+    <main class="container">
+        <h1>Прогнозирование дефолта клиента</h1>
+        <p class="status">Статус backend: <span id="backend-status">проверка...</span></p>
+
+        <form id="predict-form">
+            <div class="grid">
+                <label>LIMIT_BAL<input name="LIMIT_BAL" type="number" step="any" min="0" value="20000" required></label>
+                <label>SEX (1-2)<input name="SEX" type="number" step="1" min="1" max="2" value="2" required></label>
+                <label>EDUCATION (0-6)<input name="EDUCATION" type="number" step="1" min="0" max="6" value="2" required></label>
+                <label>MARRIAGE (0-3)<input name="MARRIAGE" type="number" step="1" min="0" max="3" value="1" required></label>
+                <label>AGE<input name="AGE" type="number" step="1" min="18" max="100" value="24" required></label>
+                <label>PAY_0<input name="PAY_0" type="number" step="1" min="-2" max="8" value="2" required></label>
+                <label>PAY_2<input name="PAY_2" type="number" step="1" min="-2" max="8" value="2" required></label>
+                <label>PAY_3<input name="PAY_3" type="number" step="1" min="-2" max="8" value="0" required></label>
+                <label>PAY_4<input name="PAY_4" type="number" step="1" min="-2" max="8" value="0" required></label>
+                <label>PAY_5<input name="PAY_5" type="number" step="1" min="-2" max="8" value="0" required></label>
+                <label>PAY_6<input name="PAY_6" type="number" step="1" min="-2" max="8" value="0" required></label>
+                <label>BILL_AMT1<input name="BILL_AMT1" type="number" step="any" value="3913" required></label>
+                <label>BILL_AMT2<input name="BILL_AMT2" type="number" step="any" value="3102" required></label>
+                <label>BILL_AMT3<input name="BILL_AMT3" type="number" step="any" value="689" required></label>
+                <label>BILL_AMT4<input name="BILL_AMT4" type="number" step="any" value="0" required></label>
+                <label>BILL_AMT5<input name="BILL_AMT5" type="number" step="any" value="0" required></label>
+                <label>BILL_AMT6<input name="BILL_AMT6" type="number" step="any" value="0" required></label>
+                <label>PAY_AMT1<input name="PAY_AMT1" type="number" step="any" min="0" value="0" required></label>
+                <label>PAY_AMT2<input name="PAY_AMT2" type="number" step="any" min="0" value="689" required></label>
+                <label>PAY_AMT3<input name="PAY_AMT3" type="number" step="any" min="0" value="0" required></label>
+                <label>PAY_AMT4<input name="PAY_AMT4" type="number" step="any" min="0" value="0" required></label>
+                <label>PAY_AMT5<input name="PAY_AMT5" type="number" step="any" min="0" value="0" required></label>
+                <label>PAY_AMT6<input name="PAY_AMT6" type="number" step="any" min="0" value="0" required></label>
+            </div>
+            <button type="submit">Рассчитать вероятность дефолта</button>
+        </form>
+
+        <section id="result" class="card" hidden>
+            <h2>Результат скоринга</h2>
+            <p>Класс предсказания: <strong id="result-class"></strong></p>
+            <p>Вероятность дефолта: <strong id="result-probability"></strong></p>
+            <pre id="result-raw"></pre>
+        </section>
+
+        <section id="error" class="card error" hidden>
+            <h2>Ошибка</h2>
+            <pre id="error-text"></pre>
+        </section>
+    </main>
+    <script src="/app.js"></script>
+</body>
+</html>

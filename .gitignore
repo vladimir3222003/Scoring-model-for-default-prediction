@@ -25,7 +25,21 @@ mlartifacts/
 
 # Great Expectations
 data/expectations/gx/uncommitted/
+
 # Terraform
+.terraform/
 **/.terraform/
 *.tfstate
 *.tfstate.*
+*.tfplan
+*.tfvars
+!*.tfvars.example
+backend.hcl
+crash.log
+crash.*.log
+
+# Local env and Kubernetes secrets
+.env
+.env.*
+!.env.example
+k8s/secret.yaml

@@ -4,13 +4,13 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from pd_model.production import save_json  
-from pd_model.production.inference import (  
+from pd_model.production import save_json  # noqa: E402
+from pd_model.production.inference import (  # noqa: E402
     load_pytorch_model,
     predict_pytorch,
 )
-from pd_model.production.model import CreditDefaultMLP  
-from pd_model.production.training import (  
+from pd_model.production.model import CreditDefaultMLP  # noqa: E402
+from pd_model.production.training import (  # noqa: E402
     classification_metrics,
     create_preprocessor,
     select_threshold,

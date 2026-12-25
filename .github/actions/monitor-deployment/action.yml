@@ -1,0 +1,145 @@
+name: Monitor Deployment
+description: Post-deploy rollout, replicas and HTTP smoke checks on GKE via existing Services
+
+inputs:
+  wif-provider:
+    description: Workload Identity Provider resource name from the caller Environment
+    required: true
+  wif-service-account:
+    description: Deployer Service Account email from the caller Environment
+    required: true
+  project-id:
+    description: GCP project ID
+    required: true
+  region:
+    description: GKE cluster location
+    required: true
+  cluster-name:
+    description: GKE cluster name
+    required: true
+  namespace:
+    description: Kubernetes namespace with pd-backend and pd-frontend
+    required: false
+    default: "default"
+  image-sha:
+    description: Expected commit SHA tag of deployed images
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    # Проверка до auth@v2: значения не выводятся, при пустом значении шаг падает.
+    - name: Validate required monitoring configuration is not empty
+      shell: bash
+      env:
+        WIF_PROVIDER: ${{ inputs.wif-provider }}
+        WIF_SERVICE_ACCOUNT: ${{ inputs.wif-service-account }}
+        PROJECT_ID: ${{ inputs.project-id }}
+        REGION: ${{ inputs.region }}
+        CLUSTER_NAME: ${{ inputs.cluster-name }}
+        IMAGE_SHA: ${{ inputs.image-sha }}
+      run: |
+        set -euo pipefail
+        for name in WIF_PROVIDER WIF_SERVICE_ACCOUNT PROJECT_ID REGION CLUSTER_NAME IMAGE_SHA; do
+          value="${!name}"
+          if [ -z "$value" ]; then
+            echo "::error::Пустой обязательный параметр мониторинга: ${name}"
+            exit 1
+          fi
+        done
+
+    - name: Authenticate to Google Cloud via Workload Identity Federation
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ inputs.wif-provider }}
+        service_account: ${{ inputs.wif-service-account }}
+
+    - name: Get GKE credentials
+      uses: google-github-actions/get-gke-credentials@v2
+      with:
+        cluster_name: ${{ inputs.cluster-name }}
+        location: ${{ inputs.region }}
+        project_id: ${{ inputs.project-id }}
+
+    - name: Check rollout status and Ready replicas
+      shell: bash
+      env:
+        NS: ${{ inputs.namespace }}
+        EXPECTED_SHA: ${{ inputs.image-sha }}
+      run: |
+        set -euo pipefail
+
+        kubectl get deployments -n "$NS"
+        kubectl rollout status deployment/pd-backend -n "$NS" --timeout=180s
+        kubectl rollout status deployment/pd-frontend -n "$NS" --timeout=180s
+
+        for dep in pd-backend pd-frontend; do
+          desired=$(kubectl get deployment "$dep" -n "$NS" -o jsonpath='{.spec.replicas}')
+          ready=$(kubectl get deployment "$dep" -n "$NS" -o jsonpath='{.status.readyReplicas}')
+          updated=$(kubectl get deployment "$dep" -n "$NS" -o jsonpath='{.status.updatedReplicas}')
+          available=$(kubectl get deployment "$dep" -n "$NS" -o jsonpath='{.status.availableReplicas}')
+          image=$(kubectl get deployment "$dep" -n "$NS" -o jsonpath='{.spec.template.spec.containers[0].image}')
+
+          echo "Deployment $dep: desired=$desired ready=${ready:-0} updated=${updated:-0} available=${available:-0}"
+          echo "Image: $image"
+
+          [ "$desired" = "${ready:-0}" ]
+          [ "$desired" = "${updated:-0}" ]
+          [ "$desired" = "${available:-0}" ]
+          case "$image" in
+            *":${EXPECTED_SHA}") ;;
+            *) echo "::error::Образ $dep не содержит SHA коммита ${EXPECTED_SHA}: $image"; exit 1 ;;
+          esac
+        done
+
+        kubectl get pods -n "$NS" -l app=pd-backend -o wide
+        kubectl get pods -n "$NS" -l app=pd-frontend -o wide
+
+    - name: HTTP health and smoke tests via Service port-forward
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        NS: ${{ inputs.namespace }}
+      run: |
+        set -euo pipefail
+
+        kubectl port-forward -n "$NS" service/pd-backend 18080:8000 >/tmp/pf-backend.log 2>&1 &
+        PF_BACKEND_PID=$!
+        kubectl port-forward -n "$NS" service/pd-frontend 18081:8080 >/tmp/pf-frontend.log 2>&1 &
+        PF_FRONTEND_PID=$!
+        trap 'kill $PF_BACKEND_PID $PF_FRONTEND_PID 2>/dev/null || true' EXIT
+
+        python3 scripts/smoke_test_api.py http://127.0.0.1:18080 --wait-seconds 60
+        python3 scripts/smoke_test_api.py http://127.0.0.1:18081 --frontend --wait-seconds 60
+
+    - name: Show cluster diagnostics on failure
+      if: failure()
+      shell: bash
+      run: |
+        cat /tmp/pf-backend.log /tmp/pf-frontend.log 2>/dev/null || true
+        kubectl get pods -A 2>/dev/null || true
+        kubectl get events --sort-by='.lastTimestamp' 2>/dev/null | tail -n 30 || true
+
+    - name: Write monitoring summary to GitHub Actions
+      shell: bash
+      env:
+        NS: ${{ inputs.namespace }}
+      run: |
+        B_IMG=$(kubectl get deployment pd-backend -n "$NS" -o jsonpath='{.spec.template.spec.containers[0].image}')
+        F_IMG=$(kubectl get deployment pd-frontend -n "$NS" -o jsonpath='{.spec.template.spec.containers[0].image}')
+        B_READY=$(kubectl get deployment pd-backend -n "$NS" -o jsonpath='{.status.readyReplicas}')
+        F_READY=$(kubectl get deployment pd-frontend -n "$NS" -o jsonpath='{.status.readyReplicas}')
+        ING_IP=$(kubectl get ingress pd-ingress -n "$NS" -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)
+        kubectl get ingress pd-ingress -n "$NS" || true
+        {
+          echo "## Post-deploy monitoring: passed"
+          echo ""
+          echo "| Resource | Image | Ready replicas |"
+          echo "|---|---|---|"
+          echo "| Deployment/pd-backend (namespace \`$NS\`) | \`$B_IMG\` | $B_READY |"
+          echo "| Deployment/pd-frontend (namespace \`$NS\`) | \`$F_IMG\` | $F_READY |"
+          echo ""
+          echo "- Rollout status: успешно"
+          echo "- HTTP /health, /openapi.json, /predict (200 и 422) на Service \`pd-backend:8000\` и через frontend \`pd-frontend:8080\`: успешно"
+          echo "- Ingress \`pd-ingress\` external IP: \`${ING_IP:-ещё не выдан}\` (GCP Load Balancer может создаваться несколько минут)"
+        } >> "$GITHUB_STEP_SUMMARY"
