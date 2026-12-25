@@ -953,21 +953,30 @@ def test_historical_new_eval_enters_next_cycle_training_not_eval(tmp_path):
 
 
 def test_real_dvc_files_and_data_untouched(tmp_path):
-    tracked_files = [
-        ROOT / "data" / "processed" / "train.csv",
-        ROOT / "data" / "processed" / "test.csv",
+    required_files = [
         ROOT / "dvc.yaml",
         ROOT / "dvc.lock",
     ]
+    for path in required_files:
+        assert path.is_file()
+
+    # CSV создаются через DVC и не гарантированно присутствуют после git checkout.
+    local_csv_files = [
+        ROOT / "data" / "processed" / "train.csv",
+        ROOT / "data" / "processed" / "test.csv",
+    ]
+    tracked_files = required_files + [p for p in local_csv_files if p.exists()]
     before = {p: pipeline.sha256_file(p) for p in tracked_files}
     exp_before = _hashes_in_dir(pipeline.DEFAULT_EXPECTATIONS_DIR)
     model_before = pipeline.sha256_file(
         ROOT / "models" / "pd_model_gradient_boosting.joblib"
     )
 
-    # Используем настоящий base train только на чтение и настоящую validate_data
-    # через изолированную копию expectations.
-    base_train_real = tracked_files[0]
+    # Настоящий base train используем, если он есть локально; иначе тестовый набор.
+    base_train_path = ROOT / "data" / "processed" / "train.csv"
+    if not base_train_path.exists():
+        base_train_path = tmp_path / "base_train.csv"
+        _write_base_train(base_train_path)
     incoming = tmp_path / "incoming"
     _save_batch(incoming, "real_p1.csv", _make_df(60, seed=21, start_id=50000))
     _save_batch(incoming, "real_p2.csv", _make_df(60, seed=22, start_id=50060))
@@ -976,7 +985,7 @@ def test_real_dvc_files_and_data_untouched(tmp_path):
     trig = pipeline.evaluate_triggers(
         incoming_dir=incoming,
         state_path=state_path,
-        base_train_path=base_train_real,
+        base_train_path=base_train_path,
         archive_dir=tmp_path / "archive",
         config={"min_new_rows": 100, "min_eval_rows": 10, "eval_fraction": 0.25},
     )
@@ -985,7 +994,7 @@ def test_real_dvc_files_and_data_untouched(tmp_path):
     staging_dir = tmp_path / "staging_real"
     res = pipeline.prepare_training_data(
         trig["candidates"],
-        base_train_real,
+        base_train_path,
         tmp_path / "archive",
         pipeline.read_state(state_path),
         config={"eval_fraction": 0.25, "min_eval_rows": 10},
@@ -994,16 +1003,16 @@ def test_real_dvc_files_and_data_untouched(tmp_path):
         run_validation=True,
     )
 
-    # Схема колонок staging CSV полностью совпадает с исходным train.csv.
-    real_columns = list(pd.read_csv(base_train_real, nrows=2).columns)
+    # Схема колонок staging CSV полностью совпадает с базовым набором.
+    real_columns = list(pd.read_csv(base_train_path, nrows=2).columns)
     staging_train = pd.read_csv(staging_dir / "data" / "processed" / "train.csv")
     staging_test = pd.read_csv(staging_dir / "data" / "processed" / "test.csv")
     assert list(staging_train.columns) == real_columns
     assert list(staging_test.columns) == real_columns
 
     # 120 новых уникальных ID (50000..50119) распределены на fit и eval,
-    # а все строки исходного train.csv сохранены в обучении.
-    base_ids = set(pd.read_csv(base_train_real, usecols=[ID_COLUMN])[ID_COLUMN])
+    # а все строки базового набора сохранены в обучении.
+    base_ids = set(pd.read_csv(base_train_path, usecols=[ID_COLUMN])[ID_COLUMN])
     assert base_ids.issubset(set(staging_train[ID_COLUMN]))
     new_ids_all = set(staging_train[ID_COLUMN]) | set(staging_test[ID_COLUMN])
     assert new_ids_all == base_ids | set(range(50000, 50120))
@@ -1754,15 +1763,21 @@ def test_mlflow_written_to_separate_retraining_db(tmp_path):
 
 
 def test_source_dvc_models_and_reports_untouched_by_cycle(tmp_path, monkeypatch):
-    tracked = [
+    required_files = [
         ROOT / "dvc.yaml",
         ROOT / "dvc.lock",
-        ROOT / "data" / "processed" / "train.csv",
-        ROOT / "data" / "processed" / "test.csv",
         ROOT / "models" / "pd_model.joblib",
         ROOT / "models" / "pd_model_gradient_boosting.joblib",
         ROOT / "reports" / "metrics.json",
     ]
+    for path in required_files:
+        assert path.is_file()
+
+    local_csv_files = [
+        ROOT / "data" / "processed" / "train.csv",
+        ROOT / "data" / "processed" / "test.csv",
+    ]
+    tracked = required_files + [p for p in local_csv_files if p.exists()]
     before = {p: pipeline.sha256_file(p) for p in tracked}
     exp_before = _hashes_in_dir(pipeline.DEFAULT_EXPECTATIONS_DIR)
 
